@@ -49,13 +49,14 @@ tests/         # ядро + чистая логика win-слоя (все ОС)
   (EditSpan) для окна подтверждения. ✅ 2026-12-15
 
 ### Этап 2. Windows-слой
-- [ ] **6. Хук клавиатуры** — `WH_KEYBOARD_LL`, отдельный поток + message loop,
+- [x] **6. Хук клавиатуры** — `WH_KEYBOARD_LL`, отдельный поток + message loop,
   `WordBuffer` по VK, `GetKeyboardLayout` (en/ru), таймаут обработчика,
-  игнор injected-событий.
-- [ ] **7. Эмуляция ввода** — `SendInput` (Unicode + Backspace), `replace_word`,
+  игнор injected-событий. ✅ 2026-12-15
+- [x] **7. Эмуляция ввода** — `SendInput` (Unicode + Backspace), `replace_word`,
   отмена при живом вводе (`ReplacementSession`), `apply_case_pattern`.
-- [ ] **8. Буфер обмена** — get/set Unicode, snapshot/restore, temporary_text,
-  ClipboardHistory, исключения password managers.
+  ✅ 2026-12-15
+- [x] **8. Буфер обмена** — get/set Unicode, snapshot/restore, temporary_text,
+  ClipboardHistory, исключения password managers. ✅ 2026-12-15
 
 ### Этап 3. Автозамена и горячие клавиши (не начат)
 - [ ] **9. Автозамена по пробелу** — convert/fix_case последнего слова,

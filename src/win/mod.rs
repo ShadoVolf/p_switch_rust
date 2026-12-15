@@ -1,0 +1,14 @@
+//! Windows-слой: хук клавиатуры, эмуляция ввода, буфер обмена.
+//!
+//! Чистая логика ([`WordBuffer`](keyboard_hook::WordBuffer),
+//! [`ClipboardHistory`](clipboard::ClipboardHistory),
+//! [`apply_case_pattern`](send_input::apply_case_pattern)) компилируется на
+//! всех платформах и покрыта тестами; вызовы WinAPI доступны только на Windows
+//! (`#[cfg(windows)]`) — на других ОС их просто нет на этапе компиляции.
+//! Никакой логики принятия решений в win-слое нет.
+
+pub mod clipboard;
+#[cfg(windows)]
+pub mod ffi;
+pub mod keyboard_hook;
+pub mod send_input;

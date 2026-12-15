@@ -2,10 +2,10 @@
 //! текстовые операции. Работает на любой платформе.
 
 use pswitcher::core::detector::{Decision, Detector, DetectorConfig};
-use pswitcher::core::layout::{convert, Language};
+use pswitcher::core::layout::{Language, convert};
 use pswitcher::core::textops::{
-    apply_edits, change_case, compute_edits, layout_convert_auto, transliterate, CaseMode,
-    TranslitDirection,
+    CaseMode, TranslitDirection, apply_edits, change_case, compute_edits, layout_convert_auto,
+    transliterate,
 };
 
 fn main() -> std::process::ExitCode {
@@ -72,13 +72,12 @@ fn positional<'a>(
 
 /// Язык по преобладанию алфавита (для `--to`/`--lang` по умолчанию).
 fn script_language(text: &str) -> Language {
-    let ru = text.chars().filter(|c| matches!(c, 'а'..='я' | 'ё' | 'А'..='Я' | 'Ё')).count();
+    let ru = text
+        .chars()
+        .filter(|c| matches!(c, 'а'..='я' | 'ё' | 'А'..='Я' | 'Ё'))
+        .count();
     let en = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    if ru >= en {
-        Language::Ru
-    } else {
-        Language::En
-    }
+    if ru >= en { Language::Ru } else { Language::En }
 }
 
 fn cmd_convert(args: &[String]) -> Result<(), String> {
@@ -173,7 +172,10 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
             edit.replacement
         );
     }
-    println!("результат применения всех правок: {}", apply_edits(original, &edits));
+    println!(
+        "результат применения всех правок: {}",
+        apply_edits(original, &edits)
+    );
     Ok(())
 }
 

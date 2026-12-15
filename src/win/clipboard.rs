@@ -1,0 +1,506 @@
+//! Буфер обмена Windows: чтение/запись текста, снимок/восстановление, история.
+//!
+//! Текст — `CF_UNICODETEXT`. Чистая логика ([`ClipboardHistory`],
+//! [`ClipboardSnapshot`]) доступна на всех платформах и покрыта тестами;
+//! вызовы WinAPI — только на Windows.
+//!
+//! Исключения менеджеров паролей: по имени процесса foreground-окна.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Имена процессов менеджеров паролей (lowercase, с `.exe` и без).
+pub const DEFAULT_PASSWORD_MANAGERS: &[&str] = &[
+    "keepass",
+    "keepassxc",
+    "keepassxc-proxy",
+    "1password",
+    "1password.exe",
+    "bitwarden",
+    "bitwarden.exe",
+    "lastpass",
+    "dashlane",
+    "enpass",
+    "roboform",
+    "passwordsafe",
+    "pwsafe",
+    "authenticator",
+    "authy",
+];
+
+/// Тип содержимого записи истории.
+///
+/// Изображения (`CF_DIB`) появятся в этапе 5 вместе с окном буфера обмена.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipKind {
+    Text,
+    Empty,
+    Other,
+}
+
+/// Снимок текстового содержимого (для временной подмены).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClipboardSnapshot {
+    /// Текст (если в буфере было что-то текстовое).
+    pub text: Option<String>,
+    /// Был ли текст в буфере.
+    pub has_text: bool,
+}
+
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+fn now_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Запись истории копирований.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    /// Идентификатор записи (для удаления/закрепления из UI).
+    pub id: u64,
+    pub kind: ClipKind,
+    pub text: Option<String>,
+    pub source_process: Option<String>,
+    /// Unix-время копирования, сек.
+    pub timestamp: f64,
+    /// Закреплённые записи не вытесняются из истории и не удаляются при clear.
+    pub pinned: bool,
+}
+
+impl HistoryEntry {
+    fn next_id() -> u64 {
+        NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Текстовая запись.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            id: Self::next_id(),
+            kind: ClipKind::Text,
+            text: Some(text.into()),
+            source_process: None,
+            timestamp: now_secs(),
+            pinned: false,
+        }
+    }
+
+    /// Короткий предпросмотр для UI.
+    pub fn preview(&self, max_len: usize) -> String {
+        if self.kind == ClipKind::Text && self.text.is_some() {
+            let t = self
+                .text
+                .as_deref()
+                .map(|t| t.replace('\n', " "))
+                .map(|t| t.trim().to_string())
+                .unwrap_or_default();
+            let count = t.chars().count();
+            if count > max_len {
+                let cut: String = t.chars().take(max_len.saturating_sub(1)).collect();
+                return format!("{cut}…");
+            }
+            return t;
+        }
+        "[пусто]".to_string()
+    }
+}
+
+/// История копирований: текст, поиск в UI, закрепление.
+///
+/// Закреплённые записи не вытесняются при переполнении и не удаляются при
+/// [`clear`](ClipboardHistory::clear) — только явным
+/// [`delete_entry`](ClipboardHistory::delete_entry)/
+/// [`toggle_pin`](ClipboardHistory::toggle_pin).
+pub struct ClipboardHistory {
+    max_entries: usize,
+    exclude_password_managers: bool,
+    extra_excludes: Vec<String>,
+    entries: Mutex<Vec<HistoryEntry>>,
+    last_text: Mutex<Option<String>>,
+}
+
+impl ClipboardHistory {
+    /// История с лимитом по умолчанию (50 записей) и исключениями менеджеров
+    /// паролей.
+    pub fn new() -> Self {
+        Self::with_max_entries(50)
+    }
+
+    /// История с заданным лимитом.
+    pub fn with_max_entries(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            exclude_password_managers: true,
+            extra_excludes: Vec::new(),
+            entries: Mutex::new(Vec::new()),
+            last_text: Mutex::new(None),
+        }
+    }
+
+    /// Учитывать исключения менеджеров паролей (по умолчанию — да).
+    pub fn exclude_password_managers(mut self, value: bool) -> Self {
+        self.exclude_password_managers = value;
+        self
+    }
+
+    /// Дополнительные исключения (имена процессов менеджеров паролей).
+    pub fn extra_excludes(mut self, list: Vec<String>) -> Self {
+        self.extra_excludes = list;
+        self
+    }
+
+    /// Явно добавить текст (без проверки foreground).
+    pub fn add_text(&self, text: impl Into<String>) -> HistoryEntry {
+        self.add_entry(HistoryEntry::text(text))
+    }
+
+    /// Добавить запись: наверх списка, дубль — наверх, лимит с защитой pinned.
+    pub fn add_entry(&self, entry: HistoryEntry) -> HistoryEntry {
+        let mut entries = self.entries.lock().expect("clipboard history lock");
+        if entry.kind == ClipKind::Text {
+            *self.last_text.lock().expect("last text lock") = entry.text.clone();
+        }
+        // тот же текст уже в истории — поднять наверх, а не дублировать
+        if let Some(pos) = entries.iter().position(|e| Self::same_content(e, &entry)) {
+            entries.remove(pos);
+        }
+        entries.insert(0, entry.clone());
+        Self::trim(&mut entries, self.max_entries);
+        entry
+    }
+
+    fn same_content(a: &HistoryEntry, b: &HistoryEntry) -> bool {
+        a.kind == b.kind && a.kind == ClipKind::Text && a.text == b.text
+    }
+
+    /// Урезать до лимита, вытесняя только незакреплённые (с конца).
+    fn trim(entries: &mut Vec<HistoryEntry>, max_entries: usize) {
+        let mut overflow = entries.len().saturating_sub(max_entries);
+        if overflow == 0 {
+            return;
+        }
+        for index in (0..entries.len()).rev() {
+            if overflow == 0 {
+                break;
+            }
+            if entries[index].pinned {
+                continue;
+            }
+            entries.remove(index);
+            overflow -= 1;
+        }
+    }
+
+    /// Прочитать буфер (текст) и добавить в историю; `None` — нечего добавлять
+    /// (пусто/дубль/менеджер паролей). Только Windows.
+    #[cfg(windows)]
+    pub fn record_current(&self) -> Option<HistoryEntry> {
+        if self.exclude_password_managers && is_password_manager_foreground(&self.extra_excludes) {
+            return None;
+        }
+        let text = get_text()?;
+        if self.last_text.lock().expect("last text lock").as_deref() == Some(text.as_str()) {
+            return None;
+        }
+        let mut entry = HistoryEntry::text(text);
+        entry.source_process = get_foreground_process_name();
+        Some(self.add_entry(entry))
+    }
+
+    /// Удалить запись (в т.ч. закреплённую — явное действие).
+    pub fn delete_entry(&self, id: u64) -> bool {
+        let mut entries = self.entries.lock().expect("clipboard history lock");
+        match entries.iter().position(|e| e.id == id) {
+            Some(pos) => {
+                entries.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Переключить закрепление записи; возвращает новое состояние.
+    pub fn toggle_pin(&self, id: u64) -> Option<bool> {
+        let mut entries = self.entries.lock().expect("clipboard history lock");
+        entries.iter_mut().find(|e| e.id == id).map(|e| {
+            e.pinned = !e.pinned;
+            e.pinned
+        })
+    }
+
+    /// Фильтр по подстроке (регистронезависимо); пустой запрос — всё.
+    pub fn search(&self, query: &str) -> Vec<HistoryEntry> {
+        self.entries()
+            .into_iter()
+            .filter(|e| self.matches(e, query))
+            .collect()
+    }
+
+    fn matches(&self, entry: &HistoryEntry, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        entry
+            .text
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains(&query.to_lowercase()))
+    }
+
+    /// Снимок записей (новые — сверху).
+    pub fn entries(&self) -> Vec<HistoryEntry> {
+        self.entries.lock().expect("clipboard history lock").clone()
+    }
+
+    /// Очистить историю, кроме закреплённых.
+    pub fn clear(&self) {
+        let mut entries = self.entries.lock().expect("clipboard history lock");
+        entries.retain(|e| e.pinned);
+        *self.last_text.lock().expect("last text lock") = None;
+    }
+
+    /// Число записей.
+    pub fn len(&self) -> usize {
+        self.entries.lock().expect("clipboard history lock").len()
+    }
+
+    /// История пуста?
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Default for ClipboardHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// --- Windows: WinAPI ---
+
+/// Открыть буфер обмена (с повторами: окно может быть занято другим процессом).
+#[cfg(windows)]
+fn open_clipboard() -> bool {
+    for _ in 0..5 {
+        if ffi_open_clipboard() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+#[cfg(windows)]
+fn ffi_open_clipboard() -> bool {
+    unsafe { crate::win::ffi::OpenClipboard(std::ptr::null_mut()) != 0 }
+}
+
+/// Прочитать Unicode-текст из буфера или `None`, если текста нет.
+#[cfg(windows)]
+pub fn get_text() -> Option<String> {
+    unsafe {
+        if crate::win::ffi::IsClipboardFormatAvailable(crate::win::ffi::CF_UNICODETEXT) == 0 {
+            return None;
+        }
+        if !open_clipboard() {
+            eprintln!("pswitcher: OpenClipboard failed (get_text)");
+            return None;
+        }
+        let result = read_clipboard_text();
+        crate::win::ffi::CloseClipboard();
+        result
+    }
+}
+
+/// Прочитать `CF_UNICODETEXT` при открытом буфере (до терминирующего NUL).
+#[cfg(windows)]
+unsafe fn read_clipboard_text() -> Option<String> {
+    let handle = unsafe { crate::win::ffi::GetClipboardData(crate::win::ffi::CF_UNICODETEXT) };
+    if handle.is_null() {
+        return None;
+    }
+    let ptr = unsafe { crate::win::ffi::GlobalLock(handle) } as *const u16;
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+    unsafe { crate::win::ffi::GlobalUnlock(handle) };
+    Some(text)
+}
+
+/// Записать Unicode-текст в буфер (очищает прежнее содержимое).
+#[cfg(windows)]
+pub fn set_text(text: &str) -> bool {
+    // UTF-16 LE + NUL
+    let data: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if !open_clipboard() {
+            eprintln!("pswitcher: OpenClipboard failed (set_text)");
+            return false;
+        }
+        let ok = write_clipboard_text(&data);
+        crate::win::ffi::CloseClipboard();
+        ok
+    }
+}
+
+/// Записать `CF_UNICODETEXT` при открытом буфере.
+#[cfg(windows)]
+unsafe fn write_clipboard_text(data: &[u16]) -> bool {
+    use crate::win::ffi::{
+        CF_UNICODETEXT, EmptyClipboard, GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock,
+        GlobalUnlock, SetClipboardData,
+    };
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data));
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u16;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        // система владеет памятью после успешного SetClipboardData
+        true
+    }
+}
+
+/// Снимок текущего текстового содержимого.
+pub fn snapshot() -> ClipboardSnapshot {
+    #[cfg(windows)]
+    {
+        let t = get_text();
+        let has_text = t.is_some();
+        ClipboardSnapshot { text: t, has_text }
+    }
+    #[cfg(not(windows))]
+    {
+        ClipboardSnapshot {
+            text: None,
+            has_text: false,
+        }
+    }
+}
+
+/// Восстановить текстовый снимок (если был текст).
+pub fn restore(snap: &ClipboardSnapshot) -> bool {
+    #[cfg(windows)]
+    {
+        match snap.text.as_deref() {
+            Some(text) if snap.has_text => set_text(text),
+            _ => false,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = snap;
+        false
+    }
+}
+
+/// Подменить буфер на `text`, по выходу из области видимости восстановить
+/// прежнее содержимое (аналог context-менеджера `temporary_text`).
+///
+/// `None` — не удалось записать текст. Только Windows.
+#[cfg(windows)]
+pub fn temporary_text(text: &str) -> Option<TemporaryText> {
+    let snap = snapshot();
+    if !set_text(text) {
+        return None;
+    }
+    Some(TemporaryText { snapshot: snap })
+}
+
+/// RAII-восстановление буфера обмена (создаётся через [`temporary_text`]).
+#[must_use = "восстановление сработает в Drop — сохраните значение"]
+pub struct TemporaryText {
+    snapshot: ClipboardSnapshot,
+}
+
+impl Drop for TemporaryText {
+    fn drop(&mut self) {
+        restore(&self.snapshot);
+    }
+}
+
+/// Имя exe foreground-процесса (lowercase) или `None`. Только Windows.
+#[cfg(windows)]
+pub fn get_foreground_process_name() -> Option<String> {
+    use crate::win::ffi::{
+        CloseHandle, GetForegroundWindow, GetWindowThreadProcessId, OpenProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 260];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        let path = String::from_utf16_lossy(&buf[..size as usize]);
+        let name = path
+            .rsplit('\\')
+            .next()
+            .unwrap_or(path.as_str())
+            .to_lowercase();
+        Some(name)
+    }
+}
+
+/// `true`, если foreground — известный менеджер паролей.
+///
+/// `extra_excludes` дополняют список [`DEFAULT_PASSWORD_MANAGERS`]; для
+/// каждого имени проверяются оба варианта — с `.exe` и без.
+#[cfg(windows)]
+pub fn is_password_manager_foreground(extra_excludes: &[String]) -> bool {
+    use std::collections::HashSet;
+    let Some(name) = get_foreground_process_name() else {
+        return false;
+    };
+    let stem = name.strip_suffix(".exe").unwrap_or(name.as_str());
+    let mut excludes: HashSet<String> = DEFAULT_PASSWORD_MANAGERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    for e in extra_excludes {
+        let e = e.to_lowercase();
+        if let Some(base) = e.strip_suffix(".exe") {
+            excludes.insert(e.clone());
+            excludes.insert(base.to_string());
+        } else {
+            excludes.insert(e.clone());
+            excludes.insert(format!("{e}.exe"));
+        }
+    }
+    excludes.contains(&name) || excludes.contains(stem)
+}
