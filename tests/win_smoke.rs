@@ -10,9 +10,19 @@ use pswitcher::win::clipboard::{
 };
 use pswitcher::win::ffi::{CloseClipboard, INPUT, OpenClipboard};
 use pswitcher::win::keyboard_hook::KeyboardHook;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+/// Системный буфер обмена один на всех: тесты работают с ним строго по очереди.
+static CLIPBOARD_LOCK: Mutex<()> = Mutex::new(());
+
+fn clipboard_guard() -> std::sync::MutexGuard<'static, ()> {
+    // отравленную блокировку забираем как есть: сериализация важнее причины паники
+    CLIPBOARD_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Буфер обмена может быть недоступен (например, в служебной сессии CI).
 fn clipboard_available() -> bool {
@@ -28,6 +38,7 @@ fn clipboard_available() -> bool {
 
 #[test]
 fn clipboard_text_roundtrip() {
+    let _guard = clipboard_guard();
     if !clipboard_available() {
         eprintln!("skip: буфер обмена недоступен в этом окружении");
         return;
@@ -38,6 +49,7 @@ fn clipboard_text_roundtrip() {
 
 #[test]
 fn clipboard_get_text_none_when_absent() {
+    let _guard = clipboard_guard();
     if !clipboard_available() {
         eprintln!("skip: буфер обмена недоступен в этом окружении");
         return;
@@ -48,6 +60,7 @@ fn clipboard_get_text_none_when_absent() {
 
 #[test]
 fn snapshot_restore() {
+    let _guard = clipboard_guard();
     if !clipboard_available() {
         eprintln!("skip: буфер обмена недоступен в этом окружении");
         return;
@@ -62,6 +75,7 @@ fn snapshot_restore() {
 
 #[test]
 fn temporary_text_restores_on_drop() {
+    let _guard = clipboard_guard();
     if !clipboard_available() {
         eprintln!("skip: буфер обмена недоступен в этом окружении");
         return;
@@ -76,6 +90,7 @@ fn temporary_text_restores_on_drop() {
 
 #[test]
 fn restore_without_text_is_noop() {
+    let _guard = clipboard_guard();
     let snap = ClipboardSnapshot {
         text: None,
         has_text: false,

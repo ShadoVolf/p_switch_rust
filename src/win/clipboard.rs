@@ -278,34 +278,34 @@ impl Default for ClipboardHistory {
     }
 }
 
-// --- Windows: WinAPI ---
-
-/// Открыть буфер обмена (с повторами: окно может быть занято другим процессом).
+// --- Windows: WinAPI ---/// Прочитать Unicode-текст из буфера или `None`, если текста нет.
+///
+/// Вся операция (open → read → close) повторяется до 5 раз: буфер обмена
+/// может быть кратковременно занят другим процессом.
 #[cfg(windows)]
-fn open_clipboard() -> bool {
+pub fn get_text() -> Option<String> {
+    if !is_text_available() {
+        return None;
+    }
     for _ in 0..5 {
-        if ffi_open_clipboard() {
-            return true;
+        if let Some(text) = get_text_once() {
+            return Some(text);
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    false
+    eprintln!("pswitcher: не удалось прочитать буфер обмена (get_text)");
+    None
 }
 
 #[cfg(windows)]
-fn ffi_open_clipboard() -> bool {
-    unsafe { crate::win::ffi::OpenClipboard(std::ptr::null_mut()) != 0 }
+fn is_text_available() -> bool {
+    unsafe { crate::win::ffi::IsClipboardFormatAvailable(crate::win::ffi::CF_UNICODETEXT) != 0 }
 }
 
-/// Прочитать Unicode-текст из буфера или `None`, если текста нет.
 #[cfg(windows)]
-pub fn get_text() -> Option<String> {
+fn get_text_once() -> Option<String> {
     unsafe {
-        if crate::win::ffi::IsClipboardFormatAvailable(crate::win::ffi::CF_UNICODETEXT) == 0 {
-            return None;
-        }
-        if !open_clipboard() {
-            eprintln!("pswitcher: OpenClipboard failed (get_text)");
+        if crate::win::ffi::OpenClipboard(std::ptr::null_mut()) == 0 {
             return None;
         }
         let result = read_clipboard_text();
@@ -335,16 +335,30 @@ unsafe fn read_clipboard_text() -> Option<String> {
 }
 
 /// Записать Unicode-текст в буфер (очищает прежнее содержимое).
+///
+/// Вся операция (open → empty → set → close) повторяется до 5 раз: буфер
+/// обмена может быть кратковременно занят другим процессом.
 #[cfg(windows)]
 pub fn set_text(text: &str) -> bool {
     // UTF-16 LE + NUL
     let data: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    for _ in 0..5 {
+        if set_text_once(&data) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    eprintln!("pswitcher: не удалось записать буфер обмена (set_text)");
+    false
+}
+
+#[cfg(windows)]
+fn set_text_once(data: &[u16]) -> bool {
     unsafe {
-        if !open_clipboard() {
-            eprintln!("pswitcher: OpenClipboard failed (set_text)");
+        if crate::win::ffi::OpenClipboard(std::ptr::null_mut()) == 0 {
             return false;
         }
-        let ok = write_clipboard_text(&data);
+        let ok = write_clipboard_text(data);
         crate::win::ffi::CloseClipboard();
         ok
     }
