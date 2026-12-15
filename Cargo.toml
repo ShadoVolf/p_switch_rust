@@ -1,0 +1,27 @@
+[package]
+name = "p-switcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Автопереключение раскладки клавиатуры для Windows 10/11 x64 — Rust-порт P_Switcher"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/ShadoVolf/p_switch_rust"
+keywords = ["punto-switcher", "keyboard-layout", "layout", "windows"]
+categories = ["os::windows-apis", "text-processing"]
+publish = false
+
+[lib]
+name = "pswitcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pswitch"
+path = "src/main.rs"
+
+# Нулевые зависимости: нужный WinAPI-минимум (WH_KEYBOARD_LL, SendInput,
+# буфер обмена) объявлен напрямую в win::ffi. Кросс-проверка windows-кода
+# делается cargo check --target x86_64-pc-windows-msvc на любой ОС.
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
