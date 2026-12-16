@@ -34,7 +34,7 @@ jobs:
         run: |
           mkdir dist
           cp target/${{ matrix.target }}/release/pswitch.exe dist/
-          cp README.md LICENSE dist/
+          Copy-Item -Path README.md, LICENSE -Destination dist/
           Compress-Archive -Path dist/* -DestinationPath ${{ matrix.archive }}
       - name: Package (Linux)
         if: matrix.os == 'ubuntu-latest'
