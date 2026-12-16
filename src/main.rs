@@ -1,6 +1,15 @@
 //! `pswitch` — диагностический CLI ядра pswitcher: раскладка, детектор,
 //! текстовые операции. Работает на любой платформе.
 
+// В release-сборке на Windows — GUI-подсистема: никакого консольного окна при
+// старте exe (раньше оно появлялось рядом с треем, т.к. бинарник был консольным,
+// а запуск без аргументов стал открывать GUI). CLI-команды не теряют вывод:
+// console::init_console прицепляется к консоли родительского терминала
+// (AttachConsole), а в GUI-режиме отсутствующие std-хэндлы подменяются на NUL,
+// чтобы журнал/обработчики ошибок не паниковали на печати. В debug-сборке
+// консольная подсистема сохраняется — диагностика разработчика как раньше.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use pswitcher::core::detector::{Decision, Detector, DetectorConfig};
 use pswitcher::core::layout::{Language, convert};
 use pswitcher::core::textops::{
@@ -10,6 +19,11 @@ use pswitcher::core::textops::{
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // До любой печати: GUI-запуск — тишина (std → NUL), CLI-запуск — вывод
+    // в терминал (attach к консоли родителя). Безопасность потоков печати:
+    // Rust лениво кэширует хэндл при первом println!/eprintln!.
+    #[cfg(windows)]
+    pswitcher::win::console::init_console(&args);
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
@@ -329,7 +343,8 @@ fn usage_text() -> String {
          \x20 case <РЕЖИМ> <ТЕКСТ>              Регистр: upper|lower|sentence|title|invert\n\
          \x20 translit <ТЕКСТ> [--to en|ru]     Транслит ГОСТ 7.79-2000 (система Б)\n\
          \x20 diff <ОРИГИНАЛ> <ИСПРАВЛЕННЫЙ>    Пословный дифф правок\n\
-         \x20 run [--default-settings]          Запустить приложение (только Windows)\n\
+         \x20 run [--no-ui] [--default-settings]   Запустить приложение (только Windows);\
+         без --no-ui — трей-UI
          \x20 help | version                    Справка | версия\n",
         env!("CARGO_PKG_VERSION")
     )

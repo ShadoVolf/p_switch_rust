@@ -75,7 +75,10 @@ impl<T: DialogImpl> DialogRunner<T> {
                 hInstance: hinstance,
                 hIcon: std::ptr::null_mut(),
                 hCursor: LoadCursorW(std::ptr::null_mut(), 32512 as LPCWSTR),
-                hbrBackground: std::ptr::null_mut(), // COLOR_BTNFACE+1
+                // Системная кисть «лицо кнопки» (COLOR_BTNFACE+1): без неё
+                // WM_ERASEBKGND не рисует фон, и клиентская область остаётся
+                // незакрашенной — «белый экран» окна диалога.
+                hbrBackground: (COLOR_BTNFACE + 1) as HANDLE,
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
             };
@@ -87,6 +90,17 @@ impl<T: DialogImpl> DialogRunner<T> {
             let sh = GetSystemMetrics(1); // SM_CYSCREEN
             let x = (sw - w) / 2;
             let y = (sh - h) / 2;
+            // Состояние устанавливаем ДО создания окна: WM_CREATE доставляется
+            // внутри CreateWindowExW, и только при уже готовом STATE в TLS
+            // wnd_proc вызовет build() и создаст контролы. Раньше состояние
+            // ставилось после CreateWindowExW — build() не запускался, окно
+            // открывалось пустым (белый экран панели настроек).
+            STATE.with(|s| {
+                *s.borrow_mut() = Some(Box::new(DialogState {
+                    hwnd: std::ptr::null_mut(),
+                    inner: &mut self.state as *mut T as *mut c_void,
+                }))
+            });
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 class_name.as_ptr(),
@@ -101,11 +115,17 @@ impl<T: DialogImpl> DialogRunner<T> {
                 hinstance,
                 std::ptr::null_mut(),
             );
+            if hwnd.is_null() {
+                // окно не создалось: снять состояние (иначе цикл не завершится
+                // чисто) и вернуть «отмену»
+                STATE.with(|s| *s.borrow_mut() = None);
+                return self.state.result();
+            }
+            // теперь известен hwnd — сохранить в состояние (нужен close_active)
             STATE.with(|s| {
-                *s.borrow_mut() = Some(Box::new(DialogState {
-                    hwnd,
-                    inner: &mut self.state as *mut T as *mut c_void,
-                }))
+                if let Some(st) = s.borrow_mut().as_mut() {
+                    st.hwnd = hwnd;
+                }
             });
             ShowWindow(hwnd, SW_SHOW);
             let mut msg = MSG::default();
@@ -173,9 +193,15 @@ trait DialogImpl: Sized {
                 });
                 0
             }
-            WM_CLOSE | WM_DESTROY => {
+            WM_CLOSE => {
+                // крестик/Alt+F4: остановить цикл и разрушить окно
+                close_active(hwnd);
+                0
+            }
+            WM_DESTROY => {
+                // окно разрушено (в т.ч. извне): страховка — снять состояние
+                // и остановить цикл, если ещё крутится
                 STATE.with(|s| *s.borrow_mut() = None);
-                unsafe { DestroyWindow(hwnd) };
                 unsafe { PostMessageW(hwnd, WM_QUIT, 0, 0) };
                 0
             }
@@ -445,16 +471,16 @@ impl DialogImpl for ConfirmDialog {
         }
     }
 
-    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+    fn on_command(&mut self, hwnd: HWND, cmd: i32) {
         match cmd {
             Self::BTN_APPLY => {
                 self.sync_from_checks();
                 self.applied = Some(self.model.applied_text());
-                close_active();
+                close_active(hwnd);
             }
             Self::BTN_CANCEL => {
                 self.applied = None;
-                close_active();
+                close_active(hwnd);
             }
             c if c >= Self::FIRST_CHECK => {
                 // галочка: пересчитать результат
@@ -470,16 +496,12 @@ impl DialogImpl for ConfirmDialog {
     }
 }
 
-/// Закрыть активный диалог (кнопкой): очистить TLS и уничтожить окно.
-fn close_active() {
-    with_state(|s| {
-        let hwnd = s.hwnd;
-        unsafe {
-            DestroyWindow(hwnd);
-            PostMessageW(hwnd, WM_QUIT, 0, 0);
-        };
-    });
+/// Закрыть активный диалог (кнопкой или крестиком): снять состояние из TLS и
+/// разрушить окно. `hwnd` берётся из wnd_proc — он валиден даже если build()
+/// не успел заполнить `DialogState.hwnd`.
+fn close_active(hwnd: HWND) {
     STATE.with(|s| *s.borrow_mut() = None);
+    unsafe { DestroyWindow(hwnd) };
 }
 
 /// Класс «Static».
@@ -960,15 +982,15 @@ impl DialogImpl for SettingsDialog {
         }
     }
 
-    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+    fn on_command(&mut self, hwnd: HWND, cmd: i32) {
         match cmd {
             Self::BTN_SAVE => {
                 self.saved = true;
-                close_active();
+                close_active(hwnd);
             }
             Self::BTN_CANCEL => {
                 self.saved = false;
-                close_active();
+                close_active(hwnd);
             }
             _ => {}
         }

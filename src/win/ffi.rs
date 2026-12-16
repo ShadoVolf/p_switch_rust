@@ -329,6 +329,21 @@ pub const GMEM_MOVEABLE: UINT = 0x0002;
 
 pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 
+// --- консоль (win/console.rs): GUI-подсистема + CLI с выводом ---
+/// Идентификатор «прицепиться к консоли родительского процесса».
+pub const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
+/// Номера стандартных хэндлов ((DWORD)−10/−11/−12).
+pub const STD_INPUT_HANDLE: DWORD = 0xFFFF_FFF6;
+pub const STD_OUTPUT_HANDLE: DWORD = 0xFFFF_FFF5;
+pub const STD_ERROR_HANDLE: DWORD = 0xFFFF_FFF4;
+pub const GENERIC_READ: DWORD = 0x8000_0000;
+pub const GENERIC_WRITE: DWORD = 0x4000_0000;
+pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
+pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
+pub const OPEN_EXISTING: DWORD = 3;
+/// Неверный хэндл ((HANDLE)−1) — вместе с NULL означает «хэндла нет».
+pub const INVALID_HANDLE_VALUE: HANDLE = usize::MAX as HANDLE;
+
 pub const LANG_EN_US: u32 = 0x0409;
 pub const LANG_RU_RU: u32 = 0x0419;
 
@@ -511,6 +526,18 @@ unsafe extern "system" {
     ) -> BOOL;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    pub fn AttachConsole(dwProcessId: DWORD) -> BOOL;
+    pub fn GetStdHandle(nStdHandle: DWORD) -> HANDLE;
+    pub fn SetStdHandle(nStdHandle: DWORD, hHandle: HANDLE) -> BOOL;
+    pub fn CreateFileW(
+        lpFileName: LPCWSTR,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: *const c_void,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: HANDLE,
+    ) -> HANDLE;
 }
 
 #[link(name = "winhttp")]

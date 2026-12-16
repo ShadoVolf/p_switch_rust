@@ -11,6 +11,8 @@
 
 pub mod clipboard;
 #[cfg(windows)]
+pub mod console;
+#[cfg(windows)]
 pub mod dialogs;
 pub mod dpapi;
 #[cfg(windows)]
