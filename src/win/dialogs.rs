@@ -634,7 +634,7 @@ impl SettingsDialog {
         s.hotkeys.check_typos = ns[6].clone();
         // онлайн-проверка
         s.spellcheck.service = match Self::edit_text(self.service_edit).trim() {
-            t if t == "languagetool" => "languagetool".into(),
+            "languagetool" => "languagetool".into(),
             _ => "yandex".into(),
         };
         s.spellcheck.languagetool_url = Self::edit_text(self.lt_url_edit).trim().to_string();

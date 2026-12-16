@@ -242,7 +242,7 @@ fn notify_icon_data(hwnd: HWND, hicon: HANDLE) -> NOTIFYICONDATAW {
 fn icon_from_argb(pixels_bgra: &[u8]) -> HANDLE {
     let size = ICON_SIZE as usize;
     let mut color_bits = vec![0u32; size * size];
-    let mut mask_bits = vec![0u8; ((size + 7) / 8) * size];
+    let mut mask_bits = vec![0u8; size.div_ceil(8) * size];
     for i in 0..size * size {
         let b = pixels_bgra[i * 4] as u32;
         let g = pixels_bgra[i * 4 + 1] as u32;
@@ -253,7 +253,7 @@ fn icon_from_argb(pixels_bgra: &[u8]) -> HANDLE {
         let row = i / size;
         let col = i % size;
         if a == 0 {
-            mask_bits[row * ((size + 7) / 8) + col / 8] |= 1 << (7 - col % 8);
+            mask_bits[row * size.div_ceil(8) + col / 8] |= 1 << (7 - col % 8);
         }
     }
     unsafe {
@@ -331,7 +331,7 @@ unsafe extern "system" fn tray_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_TIMER if wparam as usize == POLL_TIMER_ID => {
+        WM_TIMER if wparam == POLL_TIMER_ID => {
             update_from_state();
             0
         }

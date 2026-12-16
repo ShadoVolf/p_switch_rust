@@ -432,7 +432,6 @@ unsafe extern "system" {
     pub fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn GetKeyboardLayout(idThread: DWORD) -> HKL;
-    pub fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *mut NOTIFYICONDATAW) -> BOOL;
     pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HANDLE;
     pub fn DestroyIcon(hIcon: HANDLE) -> BOOL;
     pub fn CreatePopupMenu() -> HANDLE; // HMENU
@@ -453,6 +452,11 @@ unsafe extern "system" {
         hWnd: HWND,
         lptpm: *const c_void,
     ) -> BOOL;
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    pub fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *mut NOTIFYICONDATAW) -> BOOL;
 }
 
 #[link(name = "gdi32")]
