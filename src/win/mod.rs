@@ -1,4 +1,5 @@
-//! Windows-слой: хук клавиатуры, эмуляция ввода, буфер обмена.
+//! Windows-слой: хук клавиатуры, эмуляция ввода, буфер обмена, переключение
+//! раскладки, ручные операции над выделением.
 //!
 //! Чистая логика ([`WordBuffer`](keyboard_hook::WordBuffer),
 //! [`ClipboardHistory`](clipboard::ClipboardHistory),
@@ -11,4 +12,6 @@ pub mod clipboard;
 #[cfg(windows)]
 pub mod ffi;
 pub mod keyboard_hook;
+pub mod layout_switch;
+pub mod manual_ops;
 pub mod send_input;

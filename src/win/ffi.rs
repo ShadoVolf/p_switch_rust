@@ -119,6 +119,8 @@ pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_KEYUP: UINT = 0x0101;
 pub const WM_SYSKEYDOWN: UINT = 0x0104;
 pub const WM_SYSKEYUP: UINT = 0x0105;
+/// Программное переключение раскладки (WM_INPUTLANGCHANGEREQUEST).
+pub const WM_INPUTLANGCHANGEREQUEST: UINT = 0x0050;
 
 pub const INPUT_KEYBOARD: DWORD = 1;
 pub const KEYEVENTF_EXTENDEDKEY: DWORD = 0x0001;
@@ -132,6 +134,10 @@ pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
 
 pub const LANG_EN_US: u32 = 0x0409;
 pub const LANG_RU_RU: u32 = 0x0419;
+
+/// HKL раскладок (старшее слово — устройство, младшее — язык).
+pub const HKL_EN_US: usize = 0x0409_0409;
+pub const HKL_RU_RU: usize = 0x0419_0419;
 
 #[link(name = "user32")]
 unsafe extern "system" {
@@ -150,6 +156,7 @@ unsafe extern "system" {
         wMsgFilterMax: UINT,
     ) -> i32;
     pub fn PostThreadMessageW(idThread: DWORD, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
+    pub fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn SendInput(cInputs: UINT, pInputs: *const INPUT, cbSize: i32) -> UINT;
     pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
     pub fn CloseClipboard() -> BOOL;

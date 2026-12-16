@@ -79,11 +79,7 @@ fn is_printable_vk(vk: u16) -> bool {
 }
 
 /// Тип события клавиши.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EventKind {
-    Down,
-    Up,
-}
+pub use crate::core::hotkeys::EventKind;
 
 /// Одно событие с хука (без символа — только физика).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
