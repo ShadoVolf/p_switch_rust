@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const WM_APP_TRAY: UINT = 0x8000;
 /// Идентификатор значка в трее.
 const TRAY_ID: UINT = 1;
+const MENU_COMMAND_BASE: UINT = 100;
 /// Идентификатор таймера опроса раскладки.
 const POLL_TIMER_ID: usize = 1;
 
@@ -117,6 +118,10 @@ impl Tray {
         nid.szTip[..tip.len()].copy_from_slice(&tip);
         let msg = if hicon.is_null() { NIM_ADD } else { NIM_MODIFY };
         unsafe { Shell_NotifyIconW(msg, &mut nid) };
+        if msg == NIM_ADD {
+            nid.uVersion = NOTIFYICON_VERSION_4;
+            unsafe { Shell_NotifyIconW(NIM_SETVERSION, &mut nid) };
+        }
         if !hicon.is_null() {
             unsafe { DestroyIcon(*hicon) };
         }
@@ -188,22 +193,25 @@ fn show_menu(ctx: &mut TrayTls) {
             if item.disabled {
                 flags |= MFS_DISABLED;
             }
-            AppendMenuW(menu, flags, 100 + i, text.as_ptr());
+            AppendMenuW(menu, flags, (MENU_COMMAND_BASE as usize) + i, text.as_ptr());
         }
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
         SetForegroundWindow(ctx.hwnd);
         let cmd = TrackPopupMenuEx(
             menu,
-            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD,
             pt.x,
             pt.y,
             ctx.hwnd,
             std::ptr::null(),
         );
         DestroyMenu(menu);
-        let index = cmd.wrapping_sub(100) as usize;
-        if let Some(item) = items.get(index) {
+        PostMessageW(ctx.hwnd, WM_NULL, 0, 0);
+        let index = cmd
+            .checked_sub(MENU_COMMAND_BASE)
+            .map(|index| index as usize);
+        if let Some(item) = index.and_then(|index| items.get(index)) {
             if item.action == "tray:quit" {
                 (*ctx.quit).store(true, Ordering::Relaxed);
                 PostMessageW(ctx.hwnd, WM_QUIT, 0, 0);

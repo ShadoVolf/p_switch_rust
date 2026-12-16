@@ -222,6 +222,7 @@ pub const WM_APP: UINT = 0x8000;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_CREATE: UINT = 0x0001;
 pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_NULL: UINT = 0x0000;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_USER: UINT = 0x0400;
@@ -289,6 +290,8 @@ pub const NIF_INFO: DWORD = 0x0010;
 pub const NIM_ADD: DWORD = 0x0000;
 pub const NIM_MODIFY: DWORD = 0x0001;
 pub const NIM_DELETE: DWORD = 0x0002;
+pub const NIM_SETVERSION: DWORD = 0x0004;
+pub const NOTIFYICON_VERSION_4: UINT = 4;
 
 pub const MIIM_STATE: DWORD = 0x0001;
 pub const MIIM_ID: DWORD = 0x0002;
@@ -302,6 +305,7 @@ pub const MFS_CHECKED: DWORD = 0x0008;
 pub const MFS_UNCHECKED: DWORD = 0x0000;
 pub const TPM_RIGHTBUTTON: DWORD = 0x0002;
 pub const TPM_BOTTOMALIGN: DWORD = 0x0020;
+pub const TPM_RETURNCMD: DWORD = 0x0100;
 
 pub const IMAGE_ICON: DWORD = 1;
 pub const LR_DEFAULTCOLOR: DWORD = 0x0000;
@@ -451,7 +455,7 @@ unsafe extern "system" {
         y: i32,
         hWnd: HWND,
         lptpm: *const c_void,
-    ) -> BOOL;
+    ) -> UINT;
 }
 
 #[link(name = "shell32")]

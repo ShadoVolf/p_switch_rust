@@ -212,17 +212,14 @@ impl RateLimiter {
     pub fn wait_seconds(&self) -> f64 {
         let now = (self.clock)();
         let mut events = self.events.lock().expect("rate limiter lock");
-        while let Some(&oldest) = events.front() {
-            if now - oldest >= self.window {
-                events.pop_front();
-            } else {
-                break;
-            }
-        }
+        Self::remove_expired(&mut events, now, self.window);
         if events.len() < self.limit {
             return 0.0;
         }
-        self.window - (now - events[0])
+        events
+            .front()
+            .map(|oldest| (self.window - (now - oldest)).max(0.0))
+            .unwrap_or(0.0)
     }
 
     /// Занять слот; при занятых — подождать (счётчик ожидания).
@@ -232,28 +229,43 @@ impl RateLimiter {
     pub fn acquire(&self, timeout: f64, sleep: impl Fn(f64)) -> Result<(), RateLimitError> {
         let deadline = (self.clock)() + timeout;
         loop {
-            let wait = self.wait_seconds();
-            if wait <= 0.0 {
-                let now = (self.clock)();
-                self.events
-                    .lock()
-                    .expect("rate limiter lock")
-                    .push_back(now);
-                return Ok(());
-            }
             let now = (self.clock)();
+            let wait = {
+                let mut events = self.events.lock().expect("rate limiter lock");
+                Self::remove_expired(&mut events, now, self.window);
+                if events.len() < self.limit {
+                    events.push_back(now);
+                    return Ok(());
+                }
+                let Some(&oldest) = events.front() else {
+                    return Err(RateLimitError);
+                };
+                (self.window - (now - oldest)).max(0.0)
+            };
             if now + wait > deadline {
                 return Err(RateLimitError);
             }
-            sleep(wait.min(deadline - now));
+            sleep(wait);
+        }
+    }
+
+    fn remove_expired(events: &mut VecDeque<f64>, now: f64, window: f64) {
+        while let Some(&oldest) = events.front() {
+            if now - oldest >= window {
+                events.pop_front();
+            } else {
+                break;
+            }
         }
     }
 }
 
 /// Монотонное время в секундах.
 pub fn monotonic_secs() -> f64 {
-    std::time::Instant::now()
-        .duration_since(std::time::Instant::now())
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
         .as_secs_f64()
 }
 
@@ -326,7 +338,7 @@ impl LanguageToolClient {
             text = String::from_utf8_lossy(&cut).into_owned();
         }
         self.limiter
-            .acquire(30.0, |secs| {
+            .acquire(LT_RATE_WINDOW + 1.0, |secs| {
                 std::thread::sleep(std::time::Duration::from_secs_f64(secs.max(0.0)));
             })
             .map_err(|_| {
@@ -688,6 +700,35 @@ mod tests {
         assert!(slept.load(Ordering::SeqCst) > 0);
         let _ = limiter;
         let _ = clock;
+    }
+
+    #[test]
+    fn monotonic_clock_advances() {
+        let before = monotonic_secs();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(monotonic_secs() > before);
+    }
+
+    #[test]
+    fn rate_limiter_reserves_slots_atomically() {
+        let limiter = Arc::new(RateLimiter::with_clock(1, 60.0, || 1_000.0));
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let limiter = Arc::clone(&limiter);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    limiter.acquire(0.0, |_| {}).is_ok()
+                })
+            })
+            .collect();
+        let accepted = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("rate-limit worker panicked"))
+            .filter(|&accepted| accepted)
+            .count();
+        assert_eq!(accepted, 1);
     }
 
     // --- LanguageTool ---

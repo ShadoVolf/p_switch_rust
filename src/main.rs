@@ -22,8 +22,15 @@ fn main() -> std::process::ExitCode {
 
 fn run(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first() else {
-        print_usage();
-        return Ok(());
+        #[cfg(windows)]
+        {
+            return cmd_run(&[]);
+        }
+        #[cfg(not(windows))]
+        {
+            print_usage();
+            return Ok(());
+        }
     };
     let rest = &args[1..];
     match cmd.as_str() {
