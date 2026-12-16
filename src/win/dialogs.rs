@@ -97,7 +97,6 @@ impl<T: DialogImpl> DialogRunner<T> {
             // открывалось пустым (белый экран панели настроек).
             STATE.with(|s| {
                 *s.borrow_mut() = Some(Box::new(DialogState {
-                    hwnd: std::ptr::null_mut(),
                     inner: &mut self.state as *mut T as *mut c_void,
                 }))
             });
@@ -121,24 +120,22 @@ impl<T: DialogImpl> DialogRunner<T> {
                 STATE.with(|s| *s.borrow_mut() = None);
                 return self.state.result();
             }
-            // теперь известен hwnd — сохранить в состояние (нужен close_active)
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.hwnd = hwnd;
-                }
-            });
             ShowWindow(hwnd, SW_SHOW);
             let mut msg = MSG::default();
             loop {
                 let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
                 if r <= 0 {
-                    break;
+                    break; // WM_QUIT (не от диалога — например, «Выход» в трее) или ошибка
                 }
                 if STATE.with(|s| s.borrow().as_ref().is_none()) {
                     break; // диалог закрыт
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                if IsWindow(hwnd) == 0 {
+                    break; // окно разрушено — WM_QUIT от диалога не публикуем:
+                    // попавший в очередь WM_QUIT остановил бы и трей
+                }
             }
             self.state.result()
         }
@@ -147,7 +144,6 @@ impl<T: DialogImpl> DialogRunner<T> {
 
 /// Состояние активного диалога (в TLS, ptr на T).
 struct DialogState {
-    hwnd: HWND,
     inner: *mut c_void,
 }
 
@@ -194,15 +190,19 @@ trait DialogImpl: Sized {
                 0
             }
             WM_CLOSE => {
-                // крестик/Alt+F4: остановить цикл и разрушить окно
-                close_active(hwnd);
+                // крестик/Alt+F4: снять состояние и разрушить окно. Важно:
+                // DestroyWindow — строго ПОСЛЕ завершения STATE.with, чтобы
+                // WM_DESTROY не получил вложенный borrow_mut (внутри wnd_proc
+                // unwind невозможен — паника уводила бы процесс в abort)
+                STATE.with(|s| *s.borrow_mut() = None);
+                unsafe { DestroyWindow(hwnd) };
                 0
             }
             WM_DESTROY => {
-                // окно разрушено (в т.ч. извне): страховка — снять состояние
-                // и остановить цикл, если ещё крутится
+                // окно разрушено (в т.ч. извне): снять состояние. WM_QUIT здесь
+                // НЕ публикуем: цикл диалога завершается по IsWindow/STATE, а
+                // WM_QUIT, оставшийся в очереди, останавливал бы и трей
                 STATE.with(|s| *s.borrow_mut() = None);
-                unsafe { PostMessageW(hwnd, WM_QUIT, 0, 0) };
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -496,12 +496,15 @@ impl DialogImpl for ConfirmDialog {
     }
 }
 
-/// Закрыть активный диалог (кнопкой или крестиком): снять состояние из TLS и
-/// разрушить окно. `hwnd` берётся из wnd_proc — он валиден даже если build()
-/// не успел заполнить `DialogState.hwnd`.
+/// Закрыть активный диалог кнопкой: поставить `WM_CLOSE` в очередь.
+///
+/// Синхронно трогать STATE из `on_command` нельзя: обработчик выполняется
+/// внутри `with_state` (активен `borrow_mut` TLS), вложенное заимствование
+/// паникует, а паника в wnd_proc (`extern "system"`) уводит процесс в abort —
+/// приложение молча закрывалось при нажатии «Сохранить»/«Отмена».
+/// `WM_CLOSE` обрабатывается циклом позже, вне активных заимствований.
 fn close_active(hwnd: HWND) {
-    STATE.with(|s| *s.borrow_mut() = None);
-    unsafe { DestroyWindow(hwnd) };
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }
 
 /// Класс «Static».
