@@ -34,6 +34,9 @@ pub type INTERNET_PORT = u16;
 /// Тип хук-процедуры `SetWindowsHookExW`.
 pub type HOOKPROC = Option<unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>;
 
+/// Колбэк таймера `SetTimer` (не используется: сообщения WM_TIMER).
+pub type TimerProc = unsafe extern "system" fn(HWND, UINT, usize, DWORD);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct POINT {
@@ -109,6 +112,95 @@ pub struct INPUT {
     pub u: INPUTUNION,
 }
 
+// --- структуры UI ---
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ICONINFO {
+    pub fIcon: BOOL,
+    pub xHotspot: DWORD,
+    pub yHotspot: DWORD,
+    pub hbmMask: HANDLE,
+    pub hbmColor: HANDLE,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NOTIFYICONDATAW {
+    pub cbSize: DWORD,
+    pub hWnd: HWND,
+    pub uID: UINT,
+    pub uFlags: DWORD,
+    pub uCallbackMessage: UINT,
+    pub hIcon: HANDLE, // HICON
+    pub szTip: [u16; 128],
+    pub dwState: DWORD,
+    pub dwStateMask: DWORD,
+    pub szInfo: [u16; 256],
+    pub uVersion: UINT,
+    pub guidItem: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MENUITEMINFOW {
+    pub cbSize: DWORD,
+    pub fMask: DWORD,
+    pub fType: DWORD,
+    pub fState: DWORD,
+    pub wID: UINT,
+    pub hSubMenu: HANDLE, // HMENU
+    pub hbmpChecked: HANDLE,
+    pub hbmpUnchecked: HANDLE,
+    pub dwItemData: ULONG_PTR,
+    pub dwTypeData: LPWSTR,
+    pub cch: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct POINTL {
+    pub x: LONG,
+    pub y: LONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RECT {
+    pub left: LONG,
+    pub top: LONG,
+    pub right: LONG,
+    pub bottom: LONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEMTIME {
+    pub wYear: WORD,
+    pub wMonth: WORD,
+    pub wDayOfWeek: WORD,
+    pub wDay: WORD,
+    pub wHour: WORD,
+    pub wMinute: WORD,
+    pub wSecond: WORD,
+    pub wMilliseconds: WORD,
+}
+
+/// Класс окна (`RegisterClassW`).
+#[repr(C)]
+pub struct WNDCLASSW {
+    pub style: UINT,
+    pub lpfnWndProc: Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>,
+    pub cbClsExtra: i32,
+    pub cbWndExtra: i32,
+    pub hInstance: HINSTANCE,
+    pub hIcon: HANDLE,
+    pub hCursor: HANDLE,
+    pub hbrBackground: HANDLE,
+    pub lpszMenuName: LPCWSTR,
+    pub lpszClassName: LPCWSTR,
+}
+
 // --- константы ---
 
 pub const WH_KEYBOARD_LL: i32 = 13;
@@ -124,12 +216,111 @@ pub const WM_SYSKEYUP: UINT = 0x0105;
 /// Программное переключение раскладки (WM_INPUTLANGCHANGEREQUEST).
 pub const WM_INPUTLANGCHANGEREQUEST: UINT = 0x0050;
 
+// --- сообщения трея и окон ---
+/// «Мышишь над значком» (Shell_NotifyIcon).
+pub const WM_APP: UINT = 0x8000;
+pub const WM_DESTROY: UINT = 0x0002;
+pub const WM_CREATE: UINT = 0x0001;
+pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_COMMAND: UINT = 0x0111;
+pub const WM_TIMER: UINT = 0x0113;
+pub const WM_USER: UINT = 0x0400;
+/// Сallback таймера SetTimer.
+pub const WM_NIN_SELECT: UINT = WM_USER;
+pub const WM_CONTEXTMENU: UINT = 0x007B;
+pub const WM_LBUTTONUP: UINT = 0x0205;
+pub const WM_RBUTTONUP: UINT = 0x0206;
+pub const WM_RBUTTONCLK: UINT = 0x0207;
+pub const WM_ACTIVATE: UINT = 0x0006;
+pub const WM_SETFOCUS: UINT = 0x0007;
+pub const WM_KILLFOCUS: UINT = 0x0008;
+pub const WM_GETMINMAXINFO: UINT = 0x0024;
+pub const WM_SIZE: UINT = 0x0005;
+pub const WM_PAINT: UINT = 0x000F;
+pub const WM_SETCURSOR: UINT = 0x0020;
+
+pub const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
+pub const WS_VISIBLE: DWORD = 0x1000_0000;
+pub const WS_CHILD: DWORD = 0x4000_0000;
+pub const WS_POPUP: DWORD = 0x8000_0000;
+pub const WS_CAPTION: DWORD = 0x00C0_0000;
+pub const WS_SYSMENU: DWORD = 0x0008_0000;
+pub const WS_MINIMIZEBOX: DWORD = 0x0002_0000;
+pub const WS_THICKFRAME: DWORD = 0x0004_0000;
+pub const WS_EX_APPWINDOW: DWORD = 0x0004_0000;
+pub const WS_EX_TOOLWINDOW: DWORD = 0x0000_0080;
+pub const WS_EX_TOPMOST: DWORD = 0x0000_0008;
+
+pub const SW_SHOW: i32 = 5;
+pub const SW_HIDE: i32 = 0;
+pub const SW_SHOWNORMAL: i32 = 1;
+
+pub const CW_USEDEFAULT: i32 = 0x8000_0000_u32 as i32;
+
+pub const BS_CHECKBOX: DWORD = 0x0002;
+pub const BS_AUTOCHECKBOX: DWORD = 0x0003;
+pub const BS_PUSHBUTTON: DWORD = 0x0000;
+pub const BS_GROUPBOX: DWORD = 0x0007;
+pub const BS_RADIOBUTTON: DWORD = 0x0004;
+pub const WS_TABSTOP: DWORD = 0x0001_0000;
+pub const WS_BORDER: DWORD = 0x0080_0000;
+pub const ES_AUTOHSCROLL: DWORD = 0x0080;
+pub const ES_MULTILINE: DWORD = 0x0004;
+pub const ES_READONLY: DWORD = 0x0800;
+pub const ES_PASSWORD: DWORD = 0x0020;
+pub const SS_LEFT: DWORD = 0x0000;
+pub const SS_EDITCONTROL: DWORD = 0x2000;
+
+pub const WM_SETTEXT: UINT = 0x000C;
+pub const BM_GETCHECK: UINT = 0x00F0;
+pub const BM_SETCHECK: UINT = 0x00F1;
+pub const BST_CHECKED: i32 = 1;
+pub const BST_UNCHECKED: i32 = 0;
+pub const WM_GETTEXT: UINT = 0x000D;
+pub const WM_GETTEXTLENGTH: UINT = 0x000E;
+
+pub const COLOR_WINDOW: i32 = 5;
+pub const COLOR_BTNFACE: i32 = 15;
+
+pub const NIF_MESSAGE: DWORD = 0x0001;
+pub const NIF_ICON: DWORD = 0x0002;
+pub const NIF_TIP: DWORD = 0x0004;
+pub const NIF_INFO: DWORD = 0x0010;
+pub const NIM_ADD: DWORD = 0x0000;
+pub const NIM_MODIFY: DWORD = 0x0001;
+pub const NIM_DELETE: DWORD = 0x0002;
+
+pub const MIIM_STATE: DWORD = 0x0001;
+pub const MIIM_ID: DWORD = 0x0002;
+pub const MIIM_SUBMENU: DWORD = 0x0004;
+pub const MIIM_STRING: DWORD = 0x0040;
+pub const MFT_STRING: DWORD = 0x0000;
+pub const MFT_SEPARATOR: DWORD = 0x0080;
+pub const MFS_ENABLED: DWORD = 0x0000;
+pub const MFS_DISABLED: DWORD = 0x0003;
+pub const MFS_CHECKED: DWORD = 0x0008;
+pub const MFS_UNCHECKED: DWORD = 0x0000;
+pub const TPM_RIGHTBUTTON: DWORD = 0x0002;
+pub const TPM_BOTTOMALIGN: DWORD = 0x0020;
+
+pub const IMAGE_ICON: DWORD = 1;
+pub const LR_DEFAULTCOLOR: DWORD = 0x0000;
+pub const LR_DEFAULTSIZE: DWORD = 0x0040;
+pub const SHUTDOWN_PRIVILEGE: DWORD = 19;
+
+pub const USER_DEFAULT_SCREEN_DPI: DWORD = 96;
+pub const DT_LEFT: DWORD = 0x0000;
+pub const DT_WORDBREAK: DWORD = 0x0010;
+pub const DT_NOPREFIX: DWORD = 0x0800;
+
 pub const INPUT_KEYBOARD: DWORD = 1;
 pub const KEYEVENTF_EXTENDEDKEY: DWORD = 0x0001;
 pub const KEYEVENTF_KEYUP: DWORD = 0x0002;
 pub const KEYEVENTF_UNICODE: DWORD = 0x0004;
 
 pub const CF_UNICODETEXT: UINT = 13;
+/// Изображение в буфере обмена: сырой DIB (BITMAPINFOHEADER + пиксели).
+pub const CF_DIB: UINT = 8;
 pub const GMEM_MOVEABLE: UINT = 0x0002;
 
 pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
@@ -168,6 +359,70 @@ unsafe extern "system" {
     ) -> i32;
     pub fn PostThreadMessageW(idThread: DWORD, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
     pub fn PostMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> BOOL;
+    pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn DefWindowProcW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
+    pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
+    pub fn PeekMessageW(
+        lpMsg: *mut MSG,
+        hWnd: HWND,
+        wMsgFilterMin: UINT,
+        wMsgFilterMax: UINT,
+        wRemoveMsg: UINT,
+    ) -> BOOL;
+    pub fn RegisterClassW(lpWndClass: *const WNDCLASSW) -> WORD;
+    pub fn CreateWindowExW(
+        dwExStyle: DWORD,
+        lpClassName: LPCWSTR,
+        lpWindowName: LPCWSTR,
+        dwStyle: DWORD,
+        x: i32,
+        y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        hWndParent: HWND,
+        hMenu: HANDLE,
+        hInstance: HINSTANCE,
+        lpParam: *mut c_void,
+    ) -> HWND;
+    pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
+    pub fn UpdateWindow(hWnd: HWND) -> BOOL;
+    pub fn SetWindowTextW(hWnd: HWND, lpString: LPCWSTR) -> BOOL;
+    pub fn GetWindowTextW(hWnd: HWND, lpString: LPWSTR, nMaxCount: i32) -> i32;
+    pub fn GetWindowTextLengthW(hWnd: HWND) -> i32;
+    pub fn GetDlgItem(hDlg: HWND, nIDDlgItem: i32) -> HWND;
+    pub fn EnableWindow(hWnd: HWND, bEnable: BOOL) -> BOOL;
+    pub fn SetFocus(hWnd: HWND) -> HWND;
+    pub fn GetFocus() -> HWND;
+    pub fn IsWindow(hWnd: HWND) -> BOOL;
+    pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn GetWindowRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
+    pub fn MoveWindow(
+        hWnd: HWND,
+        x: i32,
+        y: i32,
+        nWidth: i32,
+        nHeight: i32,
+        bRepaint: BOOL,
+    ) -> BOOL;
+    pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
+    pub fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
+    pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub fn SetTimer(
+        hWnd: HWND,
+        nIDEvent: usize,
+        uElapse: UINT,
+        lpTimerFunc: Option<TimerProc>,
+    ) -> usize;
+    pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
+    pub fn MessageBoxW(hWnd: HWND, lpText: LPCWSTR, lpCaption: LPCWSTR, uType: DWORD) -> i32;
+    pub fn MessageBeep(uType: DWORD) -> BOOL;
+    pub fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: LPCWSTR) -> HANDLE;
+    pub fn LoadIconW(hInstance: HINSTANCE, lpIconName: LPCWSTR) -> HANDLE;
+    pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn GetForegroundWindow() -> HWND;
     pub fn SendInput(cInputs: UINT, pInputs: *const INPUT, cbSize: i32) -> UINT;
     pub fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
     pub fn CloseClipboard() -> BOOL;
@@ -175,9 +430,79 @@ unsafe extern "system" {
     pub fn GetClipboardData(uFormat: UINT) -> HANDLE;
     pub fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
     pub fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
-    pub fn GetForegroundWindow() -> HWND;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn GetKeyboardLayout(idThread: DWORD) -> HKL;
+    pub fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *mut NOTIFYICONDATAW) -> BOOL;
+    pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HANDLE;
+    pub fn DestroyIcon(hIcon: HANDLE) -> BOOL;
+    pub fn CreatePopupMenu() -> HANDLE; // HMENU
+    pub fn DestroyMenu(hMenu: HANDLE) -> BOOL;
+    pub fn AppendMenuW(hMenu: HANDLE, uFlags: DWORD, uIDNewItem: usize, lpNewItem: LPCWSTR)
+    -> BOOL;
+    pub fn InsertMenuItemW(
+        hMenu: HANDLE,
+        uItem: UINT,
+        fByPosition: BOOL,
+        lpmii: *const MENUITEMINFOW,
+    ) -> BOOL;
+    pub fn TrackPopupMenuEx(
+        hMenu: HANDLE,
+        uFlags: DWORD,
+        x: i32,
+        y: i32,
+        hWnd: HWND,
+        lptpm: *const c_void,
+    ) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+unsafe extern "system" {
+    pub fn CreateBitmap(
+        nWidth: i32,
+        nHeight: i32,
+        cPlanes: DWORD,
+        cBitsPerPel: DWORD,
+        lpvBits: *const c_void,
+    ) -> HANDLE;
+    pub fn CreateCompatibleDC(hdc: HANDLE) -> HANDLE;
+    pub fn DeleteDC(hdc: HANDLE) -> BOOL;
+    pub fn DeleteObject(hObject: HANDLE) -> BOOL;
+    pub fn SelectObject(hdc: HANDLE, hgdiobj: HANDLE) -> HANDLE;
+    pub fn GetDC(hWnd: HWND) -> HANDLE;
+    pub fn ReleaseDC(hWnd: HWND, hdc: HANDLE) -> i32;
+    pub fn SetPixel(hdc: HANDLE, x: i32, y: i32, color: DWORD) -> DWORD;
+    pub fn CreateSolidBrush(color: DWORD) -> HANDLE;
+    pub fn FillRect(hdc: HANDLE, lprc: *const RECT, hbr: HANDLE) -> i32;
+    pub fn SetBkMode(hdc: HANDLE, mode: i32) -> i32;
+    pub fn SetTextColor(hdc: HANDLE, color: DWORD) -> DWORD;
+    pub fn DrawTextW(
+        hdc: HANDLE,
+        lpchText: LPCWSTR,
+        cchText: i32,
+        lpRect: *mut RECT,
+        uFormat: DWORD,
+    ) -> i32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn GetModuleHandleW(lpModuleName: LPCWSTR) -> HMODULE;
+    pub fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HGLOBAL;
+    pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
+    pub fn GlobalUnlock(hMem: HGLOBAL) -> BOOL;
+    pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
+    pub fn GlobalSize(hMem: HGLOBAL) -> usize;
+    pub fn GetLastError() -> DWORD;
+    pub fn GetCurrentThreadId() -> DWORD;
+    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
+    pub fn QueryFullProcessImageNameW(
+        hProcess: HANDLE,
+        dwFlags: DWORD,
+        lpExeName: LPWSTR,
+        lpdwSize: *mut DWORD,
+    ) -> BOOL;
+    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
 }
 
 #[link(name = "winhttp")]
@@ -233,23 +558,4 @@ unsafe extern "system" {
         hRequest: HINTERNET,
         lpdwNumberOfBytesAvailable: *mut DWORD,
     ) -> BOOL;
-}
-
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    pub fn GetModuleHandleW(lpModuleName: LPCWSTR) -> HMODULE;
-    pub fn GlobalAlloc(uFlags: UINT, dwBytes: usize) -> HGLOBAL;
-    pub fn GlobalLock(hMem: HGLOBAL) -> *mut c_void;
-    pub fn GlobalUnlock(hMem: HGLOBAL) -> BOOL;
-    pub fn GlobalFree(hMem: HGLOBAL) -> HGLOBAL;
-    pub fn GetLastError() -> DWORD;
-    pub fn GetCurrentThreadId() -> DWORD;
-    pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
-    pub fn QueryFullProcessImageNameW(
-        hProcess: HANDLE,
-        dwFlags: DWORD,
-        lpExeName: LPWSTR,
-        lpdwSize: *mut DWORD,
-    ) -> BOOL;
-    pub fn CloseHandle(hObject: HANDLE) -> BOOL;
 }

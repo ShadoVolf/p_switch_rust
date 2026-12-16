@@ -16,11 +16,18 @@ use crate::core::exclusions::Exclusions;
 use crate::core::hotkeys::{EventKind, Hotkey, HotkeyMatcher, SelectionToggler, VK_SPACE};
 use crate::core::http::HttpTransport;
 use crate::core::layout::Language;
+use crate::core::logging;
+#[cfg(windows)]
+use crate::core::logging::Level;
 use crate::core::settings::{Settings, default_settings_path};
 use crate::core::spellcheck::{SpellChecker, detect_language, make_spellchecker};
 use crate::core::spelling::{OfflineTypoCorrector, SpellingConfig};
+use crate::core::templates::{Moment, TemplateEntry, parse_template_action};
 use crate::core::textops::layout_convert_auto;
 use crate::core::vk_map::vks_to_word;
+#[cfg(windows)]
+use crate::win::clipboard::ClipKind;
+use crate::win::clipboard::ClipboardHistory;
 use crate::win::keyboard_hook::KeyboardHook;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,6 +48,13 @@ pub struct RuntimePorts {
     pub paste_text: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// Имя exe активного окна (`None` — не определено).
     pub get_foreground_process: Box<dyn Fn() -> Option<String> + Send + Sync>,
+    /// Окно подтверждения правок: показать «исходный ↔ исправленный»,
+    /// вернуть текст с отмеченными правками (`None` — отмена).
+    /// `None`-порт — правки применяются без подтверждения (консольный режим).
+    pub confirm_edits:
+        Box<dyn Fn(&str, &[crate::core::textops::EditSpan], bool) -> Option<String> + Send + Sync>,
+    /// Локальное время для подстановок шаблонов.
+    pub local_moment: Box<dyn Fn() -> Moment + Send + Sync>,
 }
 
 impl RuntimePorts {
@@ -57,6 +71,11 @@ impl RuntimePorts {
             copy_selection: Box::new(|| crate::win::manual_ops::copy_selection(300)),
             paste_text: Box::new(|text: &str| crate::win::manual_ops::paste_text(text)),
             get_foreground_process: Box::new(crate::win::clipboard::get_foreground_process_name),
+            confirm_edits: Box::new(|original, edits, warning| {
+                let model = crate::ui::ConfirmationModel::new(original, edits.to_vec(), warning);
+                crate::win::dialogs::confirm_edits(&model)
+            }),
+            local_moment: Box::new(crate::win::tray::local_moment),
         }
     }
 
@@ -73,6 +92,9 @@ impl RuntimePorts {
             copy_selection: Box::new(none),
             paste_text: Box::new(|_| false),
             get_foreground_process: Box::new(none),
+            // окно подтверждения недоступно — применяется автоматически
+            confirm_edits: Box::new(|_, _, _| None),
+            local_moment: Box::new(Moment::now_utc),
         }
     }
 }
@@ -92,6 +114,11 @@ struct RuntimeState {
     /// Последнее слово (VK) и признак «завершено пробелом».
     last_word_vks: Option<Vec<u16>>,
     last_word_spaced: bool,
+    /// История копирований (текст и изображения).
+    clipboard_history: ClipboardHistory,
+    /// Окно подтверждения недоступно (порт-заглушка): правки применяются
+    /// автоматически — консольный режим до этапа 5.
+    ui_fallback: bool,
 }
 
 impl RuntimeState {
@@ -135,6 +162,9 @@ impl RuntimeState {
             ))
         });
         self.settings = settings;
+        self.clipboard_history =
+            ClipboardHistory::with_max_entries(self.settings.clipboard.max_entries.max(1))
+                .exclude_password_managers(self.settings.clipboard.exclude_password_managers);
     }
 
     fn app_excluded(&self, ports: &RuntimePorts) -> bool {
@@ -222,6 +252,11 @@ impl RuntimeState {
     }
 
     fn fire_action(&mut self, ports: &RuntimePorts, action: &str) {
+        // шаблоны: вставка по хоткею (template:<имя>)
+        if let Some(name) = parse_template_action(action) {
+            self.insert_template(ports, name);
+            return;
+        }
         match action {
             "toggle_autoreplace" => self.toggle_autoreplace(),
             "convert_last_word" => self.convert_last_word(ports),
@@ -230,7 +265,7 @@ impl RuntimeState {
             "check_spelling" => self.check_spelling_online(ports),
             "ai_correct" => self.ai_correct(ports),
             "check_typos" => self.check_typos_offline(ports),
-            other => eprintln!("pswitcher: неизвестное действие хоткея: {other}"),
+            other => logging::global().warn(&format!("неизвестное действие хоткея: {other}")),
         }
     }
 
@@ -258,7 +293,7 @@ impl RuntimeState {
         // частоты не меняются — пересобираем только настройки
         let freq = FrequencyTables::bundled();
         self.rebuild(settings, freq);
-        eprintln!("pswitcher: автопереключение {state}");
+        logging::global().info(&format!("автопереключение {state}"));
     }
 
     /// Pause: конвертировать последнее слово в другой раскладке.
@@ -315,12 +350,12 @@ impl RuntimeState {
 
     /// Ctrl+Alt+L: онлайн-проверка выделенного текста.
     ///
-    /// Первая подсказка каждого замечания применяется автоматически,
-    /// межалфавитные замены сервис отфильтровал ранее. Запрос уходит только
-    /// по горячей клавише.
+    /// Правки проходят окно подтверждения (этап 5): «исходный ↔
+    /// исправленный», галочка на каждую. Вне UI (порт-заглушка) —
+    /// применяется первая подсказка автоматически, как до этапа 5.
     fn check_spelling_online(&mut self, ports: &RuntimePorts) {
         let Some(checker) = &self.spellchecker else {
-            eprintln!("pswitcher: сервис онлайн-проверки не настроен");
+            logging::global().warn("сервис онлайн-проверки не настроен");
             return;
         };
         let Some(text) = (ports.copy_selection)() else {
@@ -333,11 +368,33 @@ impl RuntimeState {
         match checker.check(&text, lang) {
             Ok(result) => {
                 let corrected = result.corrected_text();
-                if corrected != text {
-                    (ports.paste_text)(&corrected);
+                if corrected == text {
+                    return;
+                }
+                if let Some(applied) = self.confirm(ports, &text, &corrected) {
+                    (ports.paste_text)(&applied);
                 }
             }
-            Err(err) => eprintln!("pswitcher: онлайн-проверка не удалась: {err}"),
+            Err(err) => logging::global().warn(&format!("онлайн-проверка не удалась: {err}")),
+        }
+    }
+
+    /// Окно подтверждения правок `original → corrected`.
+    ///
+    /// `None` — отменено или UI недоступен и правки не применяются; текст
+    /// отдаётся как есть, если правок нет.
+    fn confirm(&self, ports: &RuntimePorts, original: &str, corrected: &str) -> Option<String> {
+        if original == corrected {
+            return None;
+        }
+        let edits = crate::core::textops::compute_edits(original, corrected);
+        let warning = edits.len() >= self.settings.ai.max_edits_warning;
+        let confirmed = (ports.confirm_edits)(original, &edits, warning);
+        match confirmed {
+            Some(text) => (text != original).then_some(text),
+            // порт-заглушка (вне Windows): применить всё — консольный режим
+            None if self.ui_fallback => Some(corrected.to_string()),
+            None => None,
         }
     }
 
@@ -353,11 +410,10 @@ impl RuntimeState {
     /// Ctrl+Shift+F: AI-коррекция выделенного (или последнего слова).
     ///
     /// Жёсткий промпт допускает только орфографию/пунктуацию/явную
-    /// грамматику; без UI правки применяются сразу, предупреждение о
-    /// слишком многих правках — в лог.
+    /// грамматику; правки проходят окно подтверждения (этап 5).
     fn ai_correct(&mut self, ports: &RuntimePorts) {
         let Some(corrector) = self.ai_corrector.clone() else {
-            eprintln!("pswitcher: AI не настроен");
+            logging::global().warn("AI не настроен");
             return;
         };
         let text = match (ports.copy_selection)() {
@@ -365,7 +421,7 @@ impl RuntimeState {
             _ => match self.last_word_text(ports) {
                 Some(word) => word,
                 None => {
-                    eprintln!("pswitcher: ai_correct: текста нет");
+                    logging::global().warn("ai_correct: текста нет");
                     return;
                 }
             },
@@ -378,21 +434,23 @@ impl RuntimeState {
                     return;
                 }
                 if correction.too_many_edits {
-                    eprintln!(
-                        "pswitcher: AI: слишком много правок ({})",
+                    logging::global().warn(&format!(
+                        "AI: слишком много правок ({})",
                         correction.edits().len()
-                    );
+                    ));
                 }
-                (ports.paste_text)(&correction.corrected);
+                if let Some(applied) = self.confirm(ports, &text, &correction.corrected) {
+                    (ports.paste_text)(&applied);
+                }
             }
-            Err(err) => eprintln!("pswitcher: AI-коррекция не удалась: {err}"),
+            Err(err) => logging::global().warn(&format!("AI-коррекция не удалась: {err}")),
         }
     }
 
     /// Офлайн-проверка выделенного текста по словарю (без интернета).
     ///
-    /// В консольном режиме (окна подтверждения нет — оно появится в этапе 5)
-    /// применяется лучший кандидат каждого слова.
+    /// Правки проходят окно подтверждения (этап 5); без UI — лучший
+    /// кандидат каждого слова, как до этапа 5.
     fn check_typos_offline(&mut self, ports: &RuntimePorts) {
         let Some(text) = (ports.copy_selection)() else {
             return;
@@ -405,9 +463,41 @@ impl RuntimeState {
         if edits.is_empty() {
             return;
         }
-        let fallback = self.offline_corrector.apply_text(&text, &edits);
-        (ports.paste_text)(&fallback);
+        let corrected = self.offline_corrector.apply_text(&text, &edits);
+        if let Some(applied) = self.confirm(ports, &text, &corrected) {
+            (ports.paste_text)(&applied);
+        }
     }
+
+    /// Вставить шаблон по имени (хоткей или окно буфера обмена).
+    ///
+    /// Подстановки {date}/{time}/{datetime} — на момент вставки; имя
+    /// регистронезависимо; вставка — как paste_text.
+    fn insert_template(&mut self, ports: &RuntimePorts, name: &str) {
+        let Some(entry) = self
+            .settings
+            .templates
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name))
+            .cloned()
+        else {
+            logging::global().warn(&format!("шаблон {name:?} не найден"));
+            return;
+        };
+        let moment = (ports.local_moment)();
+        let rendered = entry.render(&moment);
+        (ports.paste_text)(&rendered);
+    }
+}
+
+static UI_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Включить авто-применение правок без окна подтверждения (консоль).
+///
+/// UI (этап 5) отключает это перед запуском: подтверждение берёт на себя
+/// окно. По умолчанию включено — CLI-режим.
+pub fn set_ui_fallback(enabled: bool) {
+    UI_FALLBACK.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Живое приложение без UI: хук → автозамена/хоткеи → win-операции.
@@ -423,6 +513,9 @@ impl Runtime {
     /// для автосохранения при изменениях.
     pub fn new(settings: Settings, ports: RuntimePorts, settings_path: Option<PathBuf>) -> Self {
         let freq = load_frequencies(&settings);
+        // порт подтверждения None-результата по умолчанию = заглушка?
+        // различаем: заглушка (вне Windows) — авто-применение правок.
+        let ui_fallback = UI_FALLBACK.load(std::sync::atomic::Ordering::Relaxed);
         let mut state = RuntimeState {
             settings: Settings::default(),
             matcher: HotkeyMatcher::new(HashMap::new()),
@@ -441,6 +534,8 @@ impl Runtime {
             ai_corrector: None,
             last_word_vks: None,
             last_word_spaced: false,
+            clipboard_history: ClipboardHistory::with_max_entries(50),
+            ui_fallback,
         };
         state.rebuild(settings, freq);
         Self {
@@ -459,13 +554,17 @@ impl Runtime {
     }
 
     /// Применить новые настройки без перезапуска (с сохранением на диск).
-    pub fn apply_settings(&mut self, settings: Settings) {
+    ///
+    /// `&self` (не `&mut`): хук не трогается, всё пересобирается внутри
+    /// `state`-лока — вызывается и из трея (`Arc<Runtime>`).
+    pub fn apply_settings(&self, settings: Settings) {
         let freq = load_frequencies(&settings);
+        let path = self.settings_path.clone();
         if let Ok(mut state) = self.state.lock() {
             state.rebuild(settings, freq);
-            if let Some(path) = &self.settings_path {
+            if let Some(path) = &path {
                 if let Err(err) = state.settings.save(path) {
-                    eprintln!("pswitcher: не удалось сохранить настройки: {err}");
+                    logging::global().warn(&format!("не удалось сохранить настройки: {err}"));
                 }
             }
         }
@@ -481,7 +580,7 @@ impl Runtime {
 
     /// Добавить слово в исключения (из меню трея): в любом регистре,
     /// дубликаты игнорируются, применяется сразу.
-    pub fn add_word_to_exclusions(&mut self, word: &str) {
+    pub fn add_word_to_exclusions(&self, word: &str) {
         let word = crate::core::exclusions::normalize_word(word);
         if word.is_empty() {
             return;
@@ -495,7 +594,7 @@ impl Runtime {
     }
 
     /// Убрать слово из исключений.
-    pub fn remove_word_from_exclusions(&mut self, word: &str) {
+    pub fn remove_word_from_exclusions(&self, word: &str) {
         let word = crate::core::exclusions::normalize_word(word);
         let mut settings = self.settings();
         let before = settings.excluded_words.len();
@@ -514,6 +613,135 @@ impl Runtime {
         (!word.is_empty()).then_some(word)
     }
 
+    // --- история буфера обмена и шаблоны (этап 5) ---
+
+    /// История копирований (записи для окна буфера обмена).
+    pub fn clipboard_history(&self) -> Vec<crate::win::clipboard::HistoryEntry> {
+        self.state
+            .lock()
+            .map(|s| s.clipboard_history.entries())
+            .unwrap_or_default()
+    }
+
+    /// Записать текущий буфер в историю (опрос UI; только Windows).
+    pub fn record_clipboard(&self) {
+        #[cfg(windows)]
+        {
+            let entry = self
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.clipboard_history.record_current());
+            if let Some(entry) = entry {
+                // журнал: только длина/тип, без текста пользователя
+                if entry.kind == ClipKind::Text {
+                    logging::global().log_user_len(
+                        Level::Info,
+                        "в историю: текст, символов:",
+                        entry_text_len(&entry),
+                    );
+                } else {
+                    logging::global().info("в историю: изображение");
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            // опрос буфера обмена вне Windows недоступен — тишина
+        }
+    }
+
+    /// Вставить запись истории: текст — в буфер, изображение — CF_DIB;
+    /// затем Ctrl+V (вставка в активное окно).
+    pub fn paste_clipboard_entry(&self, id: u64) -> bool {
+        let entry = self.state.lock().ok().and_then(|s| {
+            s.clipboard_history
+                .entries()
+                .into_iter()
+                .find(|e| e.id == id)
+        });
+        let Some(entry) = entry else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            let ok = match entry.kind {
+                ClipKind::Text => {
+                    let text = entry.text.unwrap_or_default();
+                    crate::win::clipboard::set_text(&text)
+                }
+                ClipKind::Image => entry
+                    .image_dib
+                    .as_deref()
+                    .map(crate::win::clipboard::set_image)
+                    .unwrap_or(false),
+                _ => false,
+            };
+            if ok {
+                crate::win::manual_ops::paste_text("");
+            }
+            ok
+        }
+        #[cfg(not(windows))]
+        {
+            // буфер обмена вне Windows не записывается и не вставляется
+            drop(entry);
+            false
+        }
+    }
+
+    /// Удалить запись истории (в т.ч. закреплённую — явное действие UI).
+    pub fn delete_clipboard_entry(&self, id: u64) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.clipboard_history.delete_entry(id))
+            .unwrap_or(false)
+    }
+
+    /// Переключить закрепление записи истории.
+    pub fn toggle_clipboard_pin(&self, id: u64) -> Option<bool> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.clipboard_history.toggle_pin(id))
+    }
+
+    /// Поиск по истории (пустой запрос — всё).
+    pub fn search_clipboard(&self, query: &str) -> Vec<crate::win::clipboard::HistoryEntry> {
+        self.state
+            .lock()
+            .map(|s| s.clipboard_history.search(query))
+            .unwrap_or_default()
+    }
+
+    /// Очистить историю (кроме закреплённых).
+    pub fn clear_clipboard_history(&self) {
+        if let Ok(state) = self.state.lock() {
+            state.clipboard_history.clear();
+        }
+    }
+
+    /// Шаблоны (для окна буфера обмена).
+    pub fn templates(&self) -> Vec<TemplateEntry> {
+        self.settings().templates
+    }
+
+    /// Вставить шаблон по имени (см. [`RuntimeState::insert_template`]).
+    pub fn insert_template_by_name(&self, name: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.insert_template(&self.ports, name);
+        }
+    }
+
+    /// Переключить активный AI-профиль (меню трея) с сохранением.
+    pub fn set_active_ai_profile(&self, name: &str) {
+        let mut settings = self.settings();
+        if settings.ai.profiles.iter().any(|p| p.name == name) {
+            settings.ai.active_profile = name.to_string();
+            self.apply_settings(settings);
+        }
+    }
+
     /// Раскладка активного окна (`None` — не определена).
     pub fn current_layout(&self) -> Option<Language> {
         (self.ports.get_current_layout)()
@@ -523,6 +751,14 @@ impl Runtime {
     pub fn handle_event(&self, kind: EventKind, vk: u16, injected: bool, word_vks: Option<&[u16]>) {
         if let Ok(mut state) = self.state.lock() {
             state.handle_event(&self.ports, kind, vk, injected, word_vks);
+        }
+    }
+
+    /// Выполнить действие по имени (меню трея; хоткеи идут через
+    /// `handle_event` → тот же путь).
+    pub fn fire_action(&self, action: &str) {
+        if let Ok(mut state) = self.state.lock() {
+            state.fire_action(&self.ports, action);
         }
     }
 
@@ -574,4 +810,10 @@ fn load_frequencies(settings: &Settings) -> FrequencyTables {
         freq.merge_user_dir(Path::new(&settings.dict_dir));
     }
     freq
+}
+
+/// Длина текста записи истории (для журнала без содержимого).
+#[cfg(windows)]
+fn entry_text_len(entry: &crate::win::clipboard::HistoryEntry) -> usize {
+    entry.text.as_deref().map(str::len).unwrap_or(0)
 }

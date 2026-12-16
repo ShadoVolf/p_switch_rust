@@ -19,6 +19,8 @@ struct FakeInner {
     pasted: Vec<String>,
     copied: Vec<Option<String>>,
     process: Option<String>,
+    /// Тексты, прошедшие «окно подтверждения».
+    confirmed: Vec<String>,
 }
 
 type Fake = Arc<Mutex<FakeInner>>;
@@ -61,6 +63,19 @@ fn fake_ports(f: &Fake) -> RuntimePorts {
         get_foreground_process: {
             let f = clone(f);
             Box::new(move || f.lock().unwrap().process.clone())
+        },
+        confirm_edits: {
+            let f = clone(f);
+            Box::new(move |original, edits, _warning| {
+                // фейк: «подтвердить всё» — текст после применения правок
+                // (как кнопка «Заменить» с невыключенными галочками)
+                let applied = pswitcher::core::textops::apply_edits(original, edits);
+                f.lock().unwrap().confirmed.push(applied.clone());
+                Some(applied)
+            })
+        },
+        local_moment: {
+            Box::new(|| pswitcher::core::templates::Moment::new("31.12.2026", "23:59"))
         },
     }
 }

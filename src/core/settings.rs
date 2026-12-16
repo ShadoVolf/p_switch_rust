@@ -9,7 +9,108 @@
 use crate::core::exclusions::DEFAULT_EXCLUDED_APPS;
 use crate::core::hotkeys::Hotkey;
 use crate::core::json::{Json, js};
+use crate::core::templates::TemplateEntry;
 use std::path::{Path, PathBuf};
+
+/// Настройки истории буфера обмена и шаблонов (этап 5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipboardSettings {
+    /// Записывать копирования в историю.
+    pub history_enabled: bool,
+    /// Лимит записей (закреплённые не вытесняются).
+    pub max_entries: usize,
+    /// Период опроса буфера, мс (0 — только по хоткею).
+    pub poll_interval_ms: u32,
+    /// Исключать менеджеры паролей из истории.
+    pub exclude_password_managers: bool,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            history_enabled: true,
+            max_entries: 50,
+            poll_interval_ms: 1200,
+            exclude_password_managers: true,
+        }
+    }
+}
+
+impl ClipboardSettings {
+    fn to_json(&self) -> Json {
+        Json::Object(vec![
+            ("history_enabled".into(), Json::Bool(self.history_enabled)),
+            ("max_entries".into(), Json::Number(self.max_entries as f64)),
+            (
+                "poll_interval_ms".into(),
+                Json::Number(self.poll_interval_ms as f64),
+            ),
+            (
+                "exclude_password_managers".into(),
+                Json::Bool(self.exclude_password_managers),
+            ),
+        ])
+    }
+
+    fn from_json(value: Option<&Json>) -> Self {
+        let mut settings = Self::default();
+        let Some(Json::Object(pairs)) = value else {
+            return settings;
+        };
+        for (key, value) in pairs {
+            match (key.as_str(), value) {
+                ("history_enabled", Json::Bool(b)) => settings.history_enabled = *b,
+                ("max_entries", Json::Number(n))
+                    if *n >= 1.0 && n.fract() == 0.0 && *n <= 100_000.0 =>
+                {
+                    settings.max_entries = *n as usize;
+                }
+                ("poll_interval_ms", Json::Number(n))
+                    if *n >= 0.0 && n.fract() == 0.0 && *n <= 60_000.0 =>
+                {
+                    settings.poll_interval_ms = *n as u32;
+                }
+                ("exclude_password_managers", Json::Bool(b)) => {
+                    settings.exclude_password_managers = *b
+                }
+                _ => {}
+            }
+        }
+        settings
+    }
+}
+
+/// Сетевые ограничения (этап 6: приватность).
+///
+/// `local_network_only` — разрешены только адреса внутренней сети
+/// (localhost, RFC1918/RFC4193), публичные сервисы — ошибки без запроса.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetworkSettings {
+    /// Слать только в внутреннюю сеть.
+    pub local_network_only: bool,
+}
+
+impl NetworkSettings {
+    fn to_json(&self) -> Json {
+        Json::Object(vec![(
+            "local_network_only".into(),
+            Json::Bool(self.local_network_only),
+        )])
+    }
+
+    fn from_json(value: Option<&Json>) -> Self {
+        let mut settings = Self::default();
+        let Some(Json::Object(pairs)) = value else {
+            return settings;
+        };
+        for (key, value) in pairs {
+            if let ("local_network_only", Json::Bool(b)) = (key.as_str(), value) {
+                settings.local_network_only = *b;
+            }
+        }
+        settings
+    }
+}
 
 /// Спеки хоткеев по действиям; `None` — действие выключено.
 #[derive(Clone, Debug, PartialEq)]
@@ -370,6 +471,12 @@ pub struct Settings {
     pub ai: AiSettings,
     /// Каталог с пользовательскими частотными словарями (en.txt / ru.txt).
     pub dict_dir: String,
+    /// История буфера обмена (этап 5).
+    pub clipboard: ClipboardSettings,
+    /// Сетевые ограничения (этап 6: приватность).
+    pub network: NetworkSettings,
+    /// Шаблоны текста с подстановками {date}/{time} (этап 5).
+    pub templates: Vec<TemplateEntry>,
 }
 
 impl Default for Settings {
@@ -386,6 +493,9 @@ impl Default for Settings {
             spellcheck: SpellcheckSettings::default(),
             ai: AiSettings::default(),
             dict_dir: String::new(),
+            clipboard: ClipboardSettings::default(),
+            network: NetworkSettings::default(),
+            templates: Vec::new(),
         }
     }
 }
@@ -414,6 +524,12 @@ impl Settings {
             ("spellcheck".into(), self.spellcheck.to_json()),
             ("ai".into(), self.ai.to_json()),
             ("dict_dir".into(), js(&self.dict_dir)),
+            ("clipboard".into(), self.clipboard.to_json()),
+            ("network".into(), self.network.to_json()),
+            (
+                "templates".into(),
+                Json::Array(self.templates.iter().map(|t| t.to_json()).collect()),
+            ),
         ])
     }
 
@@ -434,7 +550,18 @@ impl Settings {
                     settings.spellcheck = SpellcheckSettings::from_json(Some(value))
                 }
                 ("ai", _) => settings.ai = AiSettings::from_json(Some(value)),
+                ("clipboard", _) => settings.clipboard = ClipboardSettings::from_json(Some(value)),
+                ("network", _) => settings.network = NetworkSettings::from_json(Some(value)),
                 ("dict_dir", Json::String(s)) => settings.dict_dir = s.clone(),
+                ("templates", Json::Array(items)) => {
+                    settings.templates = items
+                        .iter()
+                        .filter(|t| matches!(t, Json::Object(_)))
+                        .map(TemplateEntry::from_json)
+                        // пустые имена бесполезны в меню и хоткеях
+                        .filter(|t| !t.name.trim().is_empty())
+                        .collect();
+                }
                 ("excluded_apps", Json::Array(items)) => {
                     settings.excluded_apps = items
                         .iter()
@@ -617,5 +744,67 @@ mod tests {
         std::fs::write(&path, "{не json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_network_templates_roundtrip() {
+        let s = Settings {
+            clipboard: ClipboardSettings {
+                history_enabled: false,
+                max_entries: 200,
+                poll_interval_ms: 500,
+                exclude_password_managers: false,
+            },
+            network: NetworkSettings {
+                local_network_only: true,
+            },
+            templates: vec![
+                TemplateEntry {
+                    name: "Подпись".into(),
+                    body: "{date} — {time}".into(),
+                    hotkey: Some("Ctrl+Alt+D".into()),
+                },
+                TemplateEntry {
+                    name: "Привет".into(),
+                    body: "Привет!".into(),
+                    hotkey: None,
+                },
+            ],
+            ..Settings::default()
+        };
+        let restored = Settings::from_json(&s.to_json());
+        assert_eq!(restored, s);
+        assert_eq!(restored.clipboard.max_entries, 200);
+        assert!(restored.network.local_network_only);
+        assert_eq!(restored.templates.len(), 2);
+        assert_eq!(restored.templates[0].hotkey.as_deref(), Some("Ctrl+Alt+D"));
+    }
+
+    #[test]
+    fn clipboard_settings_clamp_bad_values() {
+        let json = crate::core::json::Json::parse(
+            r#"{"clipboard": {"max_entries": 0, "poll_interval_ms": -5,
+                "history_enabled": "не-bool", "exclude_password_managers": false}}"#,
+        )
+        .unwrap();
+        let s = Settings::from_json(&json);
+        // неверные значения — дефолты; валидный bool применился
+        assert_eq!(s.clipboard.max_entries, 50);
+        assert_eq!(s.clipboard.poll_interval_ms, 1200);
+        assert!(s.clipboard.history_enabled);
+        assert!(!s.clipboard.exclude_password_managers);
+    }
+
+    #[test]
+    fn templates_skip_empty_names_and_bad_types() {
+        let json = crate::core::json::Json::parse(
+            r#"{"templates": ["не объект", {"name": "", "body": "x"},
+                {"name": "Ok", "body": "y", "hotkey": null}]}"#,
+        )
+        .unwrap();
+        let s = Settings::from_json(&json);
+        assert_eq!(s.templates.len(), 1);
+        assert_eq!(s.templates[0].name, "Ok");
+        assert_eq!(s.templates[0].hotkey, None);
     }
 }

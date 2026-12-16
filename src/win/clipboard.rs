@@ -30,11 +30,11 @@ pub const DEFAULT_PASSWORD_MANAGERS: &[&str] = &[
 ];
 
 /// Тип содержимого записи истории.
-///
-/// Изображения (`CF_DIB`) появятся в этапе 5 вместе с окном буфера обмена.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipKind {
     Text,
+    /// Изображение (CF_DIB, сырые байты в [`HistoryEntry::image_dib`]).
+    Image,
     Empty,
     Other,
 }
@@ -64,6 +64,9 @@ pub struct HistoryEntry {
     pub id: u64,
     pub kind: ClipKind,
     pub text: Option<String>,
+    /// Сырые байты DIB (CF_DIB) для `kind == Image`.
+    pub image_dib: Option<Vec<u8>>,
+    /// Имя процесса-источника (для окна истории).
     pub source_process: Option<String>,
     /// Unix-время копирования, сек.
     pub timestamp: f64,
@@ -82,6 +85,29 @@ impl HistoryEntry {
             id: Self::next_id(),
             kind: ClipKind::Text,
             text: Some(text.into()),
+            image_dib: None,
+            source_process: None,
+            timestamp: now_secs(),
+            pinned: false,
+        }
+    }
+
+    /// Запись-изображение (сырые байты CF_DIB).
+    ///
+    /// Подпись для UI — «изображение WxH» ([`dib_dimensions`]); само
+    /// изображение хранится байтами, показ/масштабирование — задача UI-слоя.
+    pub fn image(dib: impl Into<Vec<u8>>) -> Self {
+        let dib = dib.into();
+        let dims = dib_dimensions(&dib);
+        let text = match dims {
+            Some((w, h)) => format!("изображение {w}x{h}"),
+            None => "изображение".to_string(),
+        };
+        Self {
+            id: Self::next_id(),
+            kind: ClipKind::Image,
+            text: Some(text),
+            image_dib: Some(dib),
             source_process: None,
             timestamp: now_secs(),
             pinned: false,
@@ -104,6 +130,9 @@ impl HistoryEntry {
             }
             return t;
         }
+        if self.kind == ClipKind::Image {
+            return self.text.clone().unwrap_or_else(|| "изображение".into());
+        }
         "[пусто]".to_string()
     }
 }
@@ -120,6 +149,7 @@ pub struct ClipboardHistory {
     extra_excludes: Vec<String>,
     entries: Mutex<Vec<HistoryEntry>>,
     last_text: Mutex<Option<String>>,
+    last_dib: Mutex<Option<Vec<u8>>>,
 }
 
 impl ClipboardHistory {
@@ -137,6 +167,7 @@ impl ClipboardHistory {
             extra_excludes: Vec::new(),
             entries: Mutex::new(Vec::new()),
             last_text: Mutex::new(None),
+            last_dib: Mutex::new(None),
         }
     }
 
@@ -163,6 +194,9 @@ impl ClipboardHistory {
         if entry.kind == ClipKind::Text {
             *self.last_text.lock().expect("last text lock") = entry.text.clone();
         }
+        if entry.kind == ClipKind::Image {
+            *self.last_dib.lock().expect("last dib lock") = entry.image_dib.clone();
+        }
         // тот же текст уже в истории — поднять наверх, а не дублировать
         if let Some(pos) = entries.iter().position(|e| Self::same_content(e, &entry)) {
             entries.remove(pos);
@@ -173,7 +207,11 @@ impl ClipboardHistory {
     }
 
     fn same_content(a: &HistoryEntry, b: &HistoryEntry) -> bool {
-        a.kind == b.kind && a.kind == ClipKind::Text && a.text == b.text
+        match (a.kind, b.kind) {
+            (ClipKind::Text, ClipKind::Text) => a.text == b.text,
+            (ClipKind::Image, ClipKind::Image) => a.image_dib == b.image_dib,
+            _ => false,
+        }
     }
 
     /// Урезать до лимита, вытесняя только незакреплённые (с конца).
@@ -194,12 +232,22 @@ impl ClipboardHistory {
         }
     }
 
-    /// Прочитать буфер (текст) и добавить в историю; `None` — нечего добавлять
-    /// (пусто/дубль/менеджер паролей). Только Windows.
+    /// Прочитать буфер (текст или изображение) и добавить в историю;
+    /// `None` — нечего добавлять (пусто/дубль/менеджер паролей). Только
+    /// Windows.
     #[cfg(windows)]
     pub fn record_current(&self) -> Option<HistoryEntry> {
         if self.exclude_password_managers && is_password_manager_foreground(&self.extra_excludes) {
             return None;
+        }
+        if is_image_available() {
+            let dib = get_dib()?;
+            if self.last_dib.lock().expect("last dib lock").as_deref() == Some(dib.as_slice()) {
+                return None;
+            }
+            let mut entry = HistoryEntry::image(dib);
+            entry.source_process = get_foreground_process_name();
+            return Some(self.add_entry(entry));
         }
         let text = get_text()?;
         if self.last_text.lock().expect("last text lock").as_deref() == Some(text.as_str()) {
@@ -232,6 +280,9 @@ impl ClipboardHistory {
     }
 
     /// Фильтр по подстроке (регистронезависимо); пустой запрос — всё.
+    ///
+    /// Изображения ищутся по подписи «изображение WxH» и по подстроке
+    /// «изображение» (как в P_Switcher).
     pub fn search(&self, query: &str) -> Vec<HistoryEntry> {
         self.entries()
             .into_iter()
@@ -243,10 +294,14 @@ impl ClipboardHistory {
         if query.is_empty() {
             return true;
         }
+        let lower = query.to_lowercase();
+        if entry.kind == ClipKind::Image && "изображение".contains(&lower) {
+            return true;
+        }
         entry
             .text
             .as_deref()
-            .is_some_and(|t| t.to_lowercase().contains(&query.to_lowercase()))
+            .is_some_and(|t| t.to_lowercase().contains(&lower))
     }
 
     /// Снимок записей (новые — сверху).
@@ -259,6 +314,7 @@ impl ClipboardHistory {
         let mut entries = self.entries.lock().expect("clipboard history lock");
         entries.retain(|e| e.pinned);
         *self.last_text.lock().expect("last text lock") = None;
+        *self.last_dib.lock().expect("last dib lock") = None;
     }
 
     /// Число записей.
@@ -517,4 +573,171 @@ pub fn is_password_manager_foreground(extra_excludes: &[String]) -> bool {
         }
     }
     excludes.contains(&name) || excludes.contains(stem)
+}
+
+// --- изображения (CF_DIB) ---
+
+/// (ширина, высота) из BITMAPINFOHEADER; `None` — байты не похожи на DIB.
+///
+/// Заголовок DIB: biWidth (смещение 4, i32), biHeight (8, i32; в TopDown
+/// отрицателен — берём модуль). Платформонезависимо, для UI-подписей.
+pub fn dib_dimensions(dib: &[u8]) -> Option<(u32, u32)> {
+    const HEADER: usize = 40; // BITMAPINFOHEADER
+    if dib.len() < HEADER {
+        return None;
+    }
+    let read_i32 = |off: usize| -> Option<i32> {
+        Some(i32::from_le_bytes(dib[off..off + 4].try_into().ok()?))
+    };
+    let width = read_i32(4)?;
+    let height = read_i32(8)?.abs();
+    if width <= 0 || height == 0 {
+        return None;
+    }
+    Some((width as u32, height as u32))
+}
+
+/// Обернуть DIB в BITMAPFILEHEADER (14 байт) — получается корректный BMP.
+///
+/// UI-библиотеки читают файлы BMP, но не сырой DIB из буфера обмена; смещение
+/// данных = размер заголовка + палитры. Чистая функция над байтами.
+pub fn dib_to_bmp_bytes(dib: &[u8]) -> Option<Vec<u8>> {
+    const FILE_HEADER: usize = 14;
+    if dib.len() < 40 {
+        return None;
+    }
+    let dib_size = u32::try_from(dib.len()).ok()?;
+    // смещение пикселей: 14 + 40 + палитра (biClrUsed * 4; BI_RGB ≤ 8 bpp)
+    let bpp = u16::from_le_bytes([dib[14], dib[15]]);
+    let clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?);
+    let palette = clr_used as usize * 4;
+    if bpp > 8 && clr_used == 0 {
+        // true-color: палитры нет
+    }
+    let offset = (FILE_HEADER + 40 + palette) as u32;
+    let mut bmp = Vec::with_capacity(FILE_HEADER + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(dib_size + FILE_HEADER as u32).to_le_bytes()); // bfSize
+    bmp.extend_from_slice(&0u32.to_le_bytes()); // bfReserved1+2
+    bmp.extend_from_slice(&offset.to_le_bytes()); // bfOffBits
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+/// Есть ли в буфере обмена изображение (CF_DIB)? Только Windows.
+#[cfg(windows)]
+pub fn is_image_available() -> bool {
+    unsafe { crate::win::ffi::IsClipboardFormatAvailable(crate::win::ffi::CF_DIB) != 0 }
+}
+
+/// Прочитать изображение из буфера (CF_DIB, сырые байты) или `None`.
+///
+/// Операция (open → read → close) повторяется до 5 раз: буфер может быть
+/// кратковременно занят другим процессом. Только Windows.
+#[cfg(windows)]
+pub fn get_dib() -> Option<Vec<u8>> {
+    if !is_image_available() {
+        return None;
+    }
+    for _ in 0..5 {
+        if let Some(bytes) = get_dib_once() {
+            return Some(bytes);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    eprintln!("pswitcher: не удалось прочитать изображение из буфера (get_dib)");
+    None
+}
+
+/// Прочитать `CF_DIB` при открытом буфере (до конца блока).
+#[cfg(windows)]
+fn get_dib_once() -> Option<Vec<u8>> {
+    unsafe {
+        if crate::win::ffi::OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = read_clipboard_dib();
+        crate::win::ffi::CloseClipboard();
+        result
+    }
+}
+
+/// Байты `CF_DIB` при открытом буфере (размер — через GlobalSize).
+#[cfg(windows)]
+unsafe fn read_clipboard_dib() -> Option<Vec<u8>> {
+    use crate::win::ffi::{GetClipboardData, GlobalLock, GlobalSize, GlobalUnlock};
+    unsafe {
+        let handle = GetClipboardData(crate::win::ffi::CF_DIB);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if size == 0 {
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+        GlobalUnlock(handle);
+        Some(bytes)
+    }
+}
+
+/// Записать изображение (CF_DIB) в буфер. Только Windows.
+///
+/// Вызывающий передаёт сырые байты DIB (например, из записи истории).
+#[cfg(windows)]
+pub fn set_image(dib: &[u8]) -> bool {
+    for _ in 0..5 {
+        if set_image_once(dib) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    eprintln!("pswitcher: не удалось записать изображение в буфер (set_image)");
+    false
+}
+
+#[cfg(windows)]
+fn set_image_once(dib: &[u8]) -> bool {
+    unsafe {
+        if crate::win::ffi::OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        let ok = write_clipboard_dib(dib);
+        crate::win::ffi::CloseClipboard();
+        ok
+    }
+}
+
+/// Записать `CF_DIB` при открытом буфере.
+#[cfg(windows)]
+unsafe fn write_clipboard_dib(dib: &[u8]) -> bool {
+    use crate::win::ffi::{
+        EmptyClipboard, GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+        SetClipboardData,
+    };
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return false;
+        }
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(crate::win::ffi::CF_DIB, hmem).is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        true
+    }
 }

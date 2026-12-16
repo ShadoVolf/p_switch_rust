@@ -1,0 +1,1400 @@
+//! Диалоги этапа 5: окно подтверждения правок, окно настроек, окно буфера
+//! обмена и шаблонов (только Windows, чистый Win32: `CreateWindowExW`,
+//! стандартные контролы button/edit/scrollbar).
+//!
+//! Логика (состав, подписи, дифф, галочки) — в [`crate::ui`]; здесь только
+//! создание окон, раскладка контролов и циклы сообщений. Результаты
+//! возвращаются значениями (применять правки / нет; изменённые настройки) —
+//! решения по-прежнему за ядром/runtime.
+//!
+//! Окно подтверждения (задача 17): «исходный ↔ исправленный» с живым
+//! пересчётом результата, галочки на правки, предупреждение о слишком
+//! многих правках. Окно настроек (задача 16): автозамена, хоткеи,
+//! онлайн-проверка, AI-профиль, исключения, словари. Окно буфера обмена
+//! (задача 18): список истории (текст+изображения) с закреплением/удалением,
+//! вставка; список шаблонов с вставкой.
+//!
+//! Вне Windows всё тело модуля отсутствует — окнам нужен Win32.
+
+use crate::core::settings::Settings;
+use crate::ui::ConfirmationModel;
+use crate::win::ffi::*;
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+/// Диалог подтверждения правок: вернуть текст с отмеченными правками.
+///
+/// `None` — пользователь отменил («Оставить как есть»). Окно модальное;
+/// сигнатура повторяет `PySide6`-версию P_Switcher (original, edits, warning).
+pub fn confirm_edits(model: &ConfirmationModel) -> Option<String> {
+    let runner = DialogRunner::new(ConfirmDialog::new(model));
+    runner.run()
+}
+
+/// Окно настроек: показать текущие, вернуть изменённые.
+///
+/// `None` — отмена. Разделы (вкладки по вертикали, единый скролл):
+/// автозамена, горячие клавиши, онлайн-проверка, AI-подключения,
+/// исключения, словари, шаблоны, буфер обмена.
+pub fn edit_settings(settings: &Settings) -> Option<Settings> {
+    let runner = DialogRunner::new(SettingsDialog::new(settings));
+    runner.run()
+}
+
+/// Окно буфера обмена и шаблонов (задача 18): история копирований
+/// (текст/изображения, закрепление, удаление, поиск, вставка) и шаблоны.
+///
+/// Вставка записи — через runtime (буфер + Ctrl+V). Список перечитывается
+/// кнопкой «Обновить» (перестроение снаружи message loop, как в P_Switcher).
+pub fn clipboard_window(runtime: &crate::runtime::Runtime) {
+    clipboard_window_with_runtime(runtime);
+}
+
+// --- инфраструктура диалогов ---
+
+/// Общий каркас модального диалога: класс + окно + message loop.
+struct DialogRunner<T> {
+    state: T,
+}
+
+impl<T: DialogImpl> DialogRunner<T> {
+    fn new(state: T) -> Self {
+        Self { state }
+    }
+
+    /// Показать окно и крутить цикл до закрытия.
+    fn run(mut self) -> T::Output {
+        unsafe {
+            let class_name: Vec<u16> = T::CLASS.encode_utf16().chain(std::iter::once(0)).collect();
+            let hinstance = GetModuleHandleW(std::ptr::null_mut());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(T::wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: std::ptr::null_mut(),
+                hCursor: LoadCursorW(std::ptr::null_mut(), 32512 as LPCWSTR),
+                hbrBackground: std::ptr::null_mut(), // COLOR_BTNFACE+1
+                lpszMenuName: std::ptr::null(),
+                lpszClassName: class_name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+            let (title, w, h) = T::title_size(&self.state);
+            let title16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            // центрирование: экран − окно / 2
+            let sw = GetSystemMetrics(0); // SM_CXSCREEN
+            let sh = GetSystemMetrics(1); // SM_CYSCREEN
+            let x = (sw - w) / 2;
+            let y = (sh - h) / 2;
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                class_name.as_ptr(),
+                title16.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE, // поверх, с рамкой
+                x.max(0),
+                y.max(0),
+                w,
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            STATE.with(|s| {
+                *s.borrow_mut() = Some(Box::new(DialogState {
+                    hwnd,
+                    inner: &mut self.state as *mut T as *mut c_void,
+                }))
+            });
+            ShowWindow(hwnd, SW_SHOW);
+            let mut msg = MSG::default();
+            loop {
+                let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+                if r <= 0 {
+                    break;
+                }
+                if STATE.with(|s| s.borrow().as_ref().is_none()) {
+                    break; // диалог закрыт
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            self.state.result()
+        }
+    }
+}
+
+/// Состояние активного диалога (в TLS, ptr на T).
+struct DialogState {
+    hwnd: HWND,
+    inner: *mut c_void,
+}
+
+thread_local! {
+    static STATE: std::cell::RefCell<Option<Box<DialogState>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Что должен уметь диалог.
+trait DialogImpl: Sized {
+    /// Имя класса окна (уникальное).
+    const CLASS: &'static str;
+    /// Заголовок и размер (w, h).
+    fn title_size(&self) -> (String, i32, i32);
+    /// Создать контролы (вызывается в WM_NCCREATE..WM_CREATE).
+    fn build(&mut self, hwnd: HWND);
+    /// Процедура окна: команды контролов.
+    fn on_command(&mut self, hwnd: HWND, cmd: i32);
+    /// Результат после закрытия.
+    type Output;
+    fn result(self) -> Self::Output;
+    /// Единая процедура (закрывает окно на Esc/кнопку «Готово»).
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: UINT,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_CREATE => {
+                with_state(|s| {
+                    // безопасно: ptr на T жив, пока жив DialogRunner
+                    let inner = s.inner as *mut Self;
+                    unsafe { (*inner).build(hwnd) };
+                });
+                0
+            }
+            WM_COMMAND => {
+                let cmd = (wparam & 0xFFFF) as i32;
+                with_state(|s| {
+                    let inner = s.inner as *mut Self;
+                    unsafe { (*inner).on_command(hwnd, cmd) };
+                });
+                0
+            }
+            WM_CLOSE | WM_DESTROY => {
+                STATE.with(|s| *s.borrow_mut() = None);
+                unsafe { DestroyWindow(hwnd) };
+                unsafe { PostMessageW(hwnd, WM_QUIT, 0, 0) };
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+}
+
+/// Достать состояние диалога в TLS (внутри процедуры).
+fn with_state<R>(f: impl FnOnce(&mut DialogState) -> R) -> Option<R> {
+    STATE.with(|s| {
+        let mut guard = s.borrow_mut();
+        guard.as_mut().map(|st| f(st))
+    })
+}
+
+// --- окно подтверждения правок (задача 17) ---
+
+/// Диалог подтверждения: две панели текста, галочки правок, кнопки.
+struct ConfirmDialog {
+    model: ConfirmationModel,
+    /// Итог: `Some(текст)` — применить; `None` — оставить как есть.
+    applied: Option<String>,
+    hwnd: HWND,
+    check_boxes: Vec<HWND>,
+    result_view: HWND,
+}
+
+impl ConfirmDialog {
+    fn new(model: &ConfirmationModel) -> Self {
+        Self {
+            model: model.clone(),
+            applied: None,
+            hwnd: std::ptr::null_mut(),
+            check_boxes: Vec::new(),
+            result_view: std::ptr::null_mut(),
+        }
+    }
+
+    /// ID контролов.
+    const BTN_APPLY: i32 = 101;
+    const BTN_CANCEL: i32 = 102;
+    const FIRST_CHECK: i32 = 200;
+    const SOURCE_VIEW: i32 = 300;
+    const RESULT_VIEW_ID: i32 = 301;
+
+    /// Обновить панель результата по галочкам.
+    fn refresh_result(&mut self) {
+        let text: Vec<u16> = self
+            .model
+            .applied_text()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { SetWindowTextW(self.result_view, text.as_ptr()) };
+    }
+
+    /// Прочитать галочку i.
+    fn is_checked(&self, i: usize) -> bool {
+        if let Some(&hwnd) = self.check_boxes.get(i) {
+            unsafe { SendMessageW(hwnd, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT }
+        } else {
+            false
+        }
+    }
+
+    /// Синхронизировать модель с галочками окна.
+    fn sync_from_checks(&mut self) {
+        for i in 0..self.model.edits.len() {
+            let checked = self.is_checked(i);
+            if let Some(edit) = self.model.edits.get_mut(i) {
+                edit.accepted = checked;
+            }
+        }
+    }
+}
+
+impl DialogImpl for ConfirmDialog {
+    const CLASS: &'static str = "PswConfirmDlg";
+    type Output = Option<String>;
+
+    fn title_size(&self) -> (String, i32, i32) {
+        let extra = if self.model.too_many_edits { 40 } else { 0 };
+        ("Подтверждение правок".into(), 680, 420 + extra)
+    }
+
+    fn build(&mut self, hwnd: HWND) {
+        self.hwnd = hwnd;
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null_mut());
+            let mut y = 10;
+            // предупреждение о слишком многих правках
+            if self.model.too_many_edits {
+                let warn: Vec<u16> = format!(
+                    "Предупреждение: слишком много правок ({}) — проверьте каждую внимательно",
+                    self.model.edits.len()
+                )
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+                CreateWindowExW(
+                    0,
+                    static_control(),
+                    warn.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    10,
+                    y,
+                    650,
+                    32,
+                    hwnd,
+                    1100 as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                y += 40;
+            }
+            // исходный текст
+            let src_label: Vec<u16> = "Исходный текст:"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                static_control(),
+                src_label.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                y,
+                320,
+                20,
+                hwnd,
+                1101 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            let src16: Vec<u16> = self
+                .model
+                .original
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                edit_control(),
+                src16.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY,
+                10,
+                y + 22,
+                320,
+                160,
+                hwnd,
+                Self::SOURCE_VIEW as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            // результат
+            let res_label: Vec<u16> = "Результат (отмеченные правки):"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                static_control(),
+                res_label.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                340,
+                y,
+                320,
+                20,
+                hwnd,
+                1102 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            self.result_view = CreateWindowExW(
+                0,
+                edit_control(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY,
+                340,
+                y + 22,
+                320,
+                160,
+                hwnd,
+                Self::RESULT_VIEW_ID as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            y += 190;
+            // галочки правок
+            let labels = self.model.edit_labels(64);
+            self.check_boxes = labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    CreateWindowExW(
+                        0,
+                        button_control(),
+                        text.as_ptr(),
+                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                        10,
+                        y + (i as i32) * 24,
+                        650,
+                        22,
+                        hwnd,
+                        (Self::FIRST_CHECK + i as i32) as HANDLE,
+                        hinstance,
+                        std::ptr::null_mut(),
+                    )
+                })
+                .collect();
+            y += (labels.len() as i32) * 24 + 30;
+            // кнопки: «Заменить» и «Оставить как есть»
+            let apply: Vec<u16> = "Заменить"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                button_control(),
+                apply.as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                440,
+                y,
+                105,
+                28,
+                hwnd,
+                Self::BTN_APPLY as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            let cancel: Vec<u16> = "Оставить как есть"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                button_control(),
+                cancel.as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                550,
+                y,
+                120,
+                28,
+                hwnd,
+                Self::BTN_CANCEL as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            // стартовые состояния галочек + результат
+            for (i, &cb) in self.check_boxes.iter().enumerate() {
+                let checked = self.model.edits.get(i).is_some_and(|e| e.accepted);
+                SendMessageW(
+                    cb,
+                    BM_SETCHECK,
+                    if checked {
+                        BST_CHECKED as WPARAM
+                    } else {
+                        BST_UNCHECKED as WPARAM
+                    },
+                    0,
+                );
+            }
+            self.hwnd = hwnd;
+            self.refresh_result();
+        }
+    }
+
+    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+        match cmd {
+            Self::BTN_APPLY => {
+                self.sync_from_checks();
+                self.applied = Some(self.model.applied_text());
+                close_active();
+            }
+            Self::BTN_CANCEL => {
+                self.applied = None;
+                close_active();
+            }
+            c if c >= Self::FIRST_CHECK => {
+                // галочка: пересчитать результат
+                self.sync_from_checks();
+                self.refresh_result();
+            }
+            _ => {}
+        }
+    }
+
+    fn result(mut self) -> Option<String> {
+        self.applied.take()
+    }
+}
+
+/// Закрыть активный диалог (кнопкой): очистить TLS и уничтожить окно.
+fn close_active() {
+    with_state(|s| {
+        let hwnd = s.hwnd;
+        unsafe {
+            DestroyWindow(hwnd);
+            PostMessageW(hwnd, WM_QUIT, 0, 0);
+        };
+    });
+    STATE.with(|s| *s.borrow_mut() = None);
+}
+
+/// Класс «Static».
+fn static_control() -> LPCWSTR {
+    to_wide("Static")
+}
+
+/// Класс «Edit».
+fn edit_control() -> LPCWSTR {
+    to_wide("Edit")
+}
+
+/// Класс «Button».
+fn button_control() -> LPCWSTR {
+    to_wide("Button")
+}
+
+/// Строки классов (UTF-16, NUL-терминированные).
+///
+/// Статический кэш не нужен: классов контролей конечное число, каждая строка
+/// «утекает» один раз и живёт до конца процесса (как HINSTANCE-ресурсы Win32).
+fn to_wide(s: &str) -> LPCWSTR {
+    let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
+    // захват указателя остаётся валидным: Vec leak'd
+    Box::into_raw(wide.into_boxed_slice()) as *mut u16
+}
+
+// --- окно настроек (задача 16) ---
+
+/// Окно настроек: контролы полей + «Сохранить»/«Отмена».
+///
+/// Из-за отсутствия вкладок Win32-классов без comctl32 разделы идут
+/// сверху вниз (заголовки-группы). Поля: флажки и однострочные Edit —
+/// список значений (исключения/словари) в многострочном Edit, по строке
+/// на значение.
+struct SettingsDialog {
+    /// Исходные настройки (None-поля — «не менять»).
+    initial: Settings,
+    /// Сработало ли «Сохранить».
+    saved: bool,
+    hwnd: HWND,
+    // контролы по разделам
+    autoreplace_check: HWND,
+    min_len_edit: HWND,
+    hotkey_edits: Vec<(u16, HWND)>, // (индекс спека, окно)
+    service_edit: HWND,
+    lt_url_edit: HWND,
+    lt_style_check: HWND,
+    lang_edit: HWND,
+    ai_provider_edit: HWND,
+    ai_base_url_edit: HWND,
+    ai_model_edit: HWND,
+    ai_fallback_edit: HWND,
+    ai_timeout_edit: HWND,
+    excluded_apps_edit: HWND,
+    excluded_words_edit: HWND,
+    dict_dir_edit: HWND,
+    templates_edit: HWND,
+    clipboard_max_edit: HWND,
+}
+
+/// Индексы спеков хоткеев (порядок `HotkeySettings::specs`).
+const HOTKEY_FIELDS: [&str; 7] = [
+    "convert_last_word",
+    "convert_selection",
+    "switch_layout",
+    "toggle_autoreplace",
+    "check_spelling",
+    "ai_correct",
+    "check_typos",
+];
+
+impl SettingsDialog {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            initial: settings.clone(),
+            saved: false,
+            hwnd: std::ptr::null_mut(),
+            autoreplace_check: std::ptr::null_mut(),
+            min_len_edit: std::ptr::null_mut(),
+            hotkey_edits: Vec::new(),
+            service_edit: std::ptr::null_mut(),
+            lt_url_edit: std::ptr::null_mut(),
+            lt_style_check: std::ptr::null_mut(),
+            lang_edit: std::ptr::null_mut(),
+            ai_provider_edit: std::ptr::null_mut(),
+            ai_base_url_edit: std::ptr::null_mut(),
+            ai_model_edit: std::ptr::null_mut(),
+            ai_fallback_edit: std::ptr::null_mut(),
+            ai_timeout_edit: std::ptr::null_mut(),
+            excluded_apps_edit: std::ptr::null_mut(),
+            excluded_words_edit: std::ptr::null_mut(),
+            dict_dir_edit: std::ptr::null_mut(),
+            templates_edit: std::ptr::null_mut(),
+            clipboard_max_edit: std::ptr::null_mut(),
+        }
+    }
+
+    const BTN_SAVE: i32 = 101;
+    const BTN_CANCEL: i32 = 102;
+
+    /// Прочитать текст Edit-окна.
+    fn edit_text(hwnd: HWND) -> String {
+        unsafe {
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..len])
+        }
+    }
+
+    /// Собрать настройки из контролов.
+    fn collect(&self) -> Settings {
+        let mut s = self.initial.clone();
+        unsafe {
+            s.autoreplace_enabled =
+                SendMessageW(self.autoreplace_check, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT;
+        }
+        s.min_word_len = Self::edit_text(self.min_len_edit)
+            .trim()
+            .parse()
+            .unwrap_or(s.min_word_len);
+        // хоткеи
+        let specs = s.hotkeys.specs();
+        let mut new_specs: Vec<Option<String>> = Vec::new();
+        for (i, (_, current)) in specs.iter().enumerate() {
+            let edited = self
+                .hotkey_edits
+                .iter()
+                .find(|(idx, _)| *idx as usize == i)
+                .map(|&(_, hwnd)| Self::edit_text(hwnd))
+                .unwrap_or_default();
+            let value = if edited.trim().is_empty() {
+                None // пусто — действие выключено
+            } else {
+                Some(edited.trim().to_string())
+            };
+            let _ = current;
+            new_specs.push(value);
+        }
+        let ns = new_specs;
+        s.hotkeys.convert_last_word = ns[0].clone();
+        s.hotkeys.convert_selection = ns[1].clone();
+        s.hotkeys.switch_layout = ns[2].clone();
+        s.hotkeys.toggle_autoreplace = ns[3].clone();
+        s.hotkeys.check_spelling = ns[4].clone();
+        s.hotkeys.ai_correct = ns[5].clone();
+        s.hotkeys.check_typos = ns[6].clone();
+        // онлайн-проверка
+        s.spellcheck.service = match Self::edit_text(self.service_edit).trim() {
+            t if t == "languagetool" => "languagetool".into(),
+            _ => "yandex".into(),
+        };
+        s.spellcheck.languagetool_url = Self::edit_text(self.lt_url_edit).trim().to_string();
+        s.spellcheck.languagetool_disable_style = unsafe {
+            SendMessageW(self.lt_style_check, BM_GETCHECK, 0, 0) == BST_CHECKED as LRESULT
+        };
+        s.spellcheck.language = match Self::edit_text(self.lang_edit).trim() {
+            "ru" | "en" => Self::edit_text(self.lang_edit).trim().to_string(),
+            _ => "auto".into(),
+        };
+        // AI (первый профиль — активный редактируется)
+        if let Some(profile) = s.ai.profiles.first_mut() {
+            profile.provider = Self::edit_text(self.ai_provider_edit).trim().to_lowercase();
+            profile.base_url = Self::edit_text(self.ai_base_url_edit).trim().to_string();
+            profile.model = Self::edit_text(self.ai_model_edit).trim().to_string();
+            profile.fallback_models = Self::edit_text(self.ai_fallback_edit)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            profile.timeout_s = Self::edit_text(self.ai_timeout_edit)
+                .trim()
+                .parse::<f64>()
+                .map(|v| if v > 0.0 { v } else { profile.timeout_s })
+                .unwrap_or(profile.timeout_s);
+        }
+        // исключения: по строке
+        s.excluded_apps = Self::edit_text(self.excluded_apps_edit)
+            .lines()
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        s.excluded_words = Self::edit_text(self.excluded_words_edit)
+            .lines()
+            .map(|l| l.trim().to_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect();
+        s.dict_dir = Self::edit_text(self.dict_dir_edit).trim().to_string();
+        // шаблоны: «Имя | текст | хоткей» по строке
+        s.templates = Self::edit_text(self.templates_edit)
+            .lines()
+            .filter_map(|line| {
+                let mut parts = line.split('|');
+                let name = parts.next()?.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let body = parts.next().unwrap_or("").trim().to_string();
+                let hotkey = parts
+                    .next()
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty());
+                Some(crate::core::templates::TemplateEntry { name, body, hotkey })
+            })
+            .collect();
+        s.clipboard.max_entries = Self::edit_text(self.clipboard_max_edit)
+            .trim()
+            .parse()
+            .map(|n: usize| n.max(1))
+            .unwrap_or(s.clipboard.max_entries);
+        s
+    }
+}
+
+impl DialogImpl for SettingsDialog {
+    const CLASS: &'static str = "PswSettingsDlg";
+    type Output = Option<Settings>;
+
+    fn title_size(&self) -> (String, i32, i32) {
+        ("Настройки P_Switcher".into(), 560, 640)
+    }
+
+    fn build(&mut self, hwnd: HWND) {
+        use crate::core::settings::Settings as S;
+        let s: &S = &self.initial;
+        self.hwnd = hwnd;
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null_mut());
+            let mut y = 10;
+            let mut label = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let h = CreateWindowExW(
+                    0,
+                    static_control(),
+                    wide.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | SS_LEFT,
+                    10,
+                    *y,
+                    530,
+                    18,
+                    hwnd,
+                    0 as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                *y += 22;
+                h
+            };
+            let label = &mut label;
+            let mut edit = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let h = CreateWindowExW(
+                    0,
+                    edit_control(),
+                    wide.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                    10,
+                    *y,
+                    530,
+                    22,
+                    hwnd,
+                    0 as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                *y += 26;
+                h
+            };
+            let edit = &mut edit;
+            let mut check = |text: &str, hwnd: HWND, y: &mut i32, checked: bool| -> HWND {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let h = CreateWindowExW(
+                    0,
+                    button_control(),
+                    wide.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX | WS_TABSTOP,
+                    10,
+                    *y,
+                    530,
+                    20,
+                    hwnd,
+                    0 as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                SendMessageW(
+                    h,
+                    BM_SETCHECK,
+                    if checked {
+                        BST_CHECKED as WPARAM
+                    } else {
+                        BST_UNCHECKED as WPARAM
+                    },
+                    0,
+                );
+                *y += 24;
+                h
+            };
+            let check = &mut check;
+
+            // --- автозамена ---
+            self.autoreplace_check = check(
+                "Автопереключение раскладки (по пробелу)",
+                hwnd,
+                &mut y,
+                s.autoreplace_enabled,
+            );
+            label("Минимальная длина слова:", hwnd, &mut y);
+            self.min_len_edit = edit(&s.min_word_len.to_string(), hwnd, &mut y);
+
+            // --- горячие клавиши ---
+            label(
+                "Горячие клавиши (пусто — действие выключено):",
+                hwnd,
+                &mut y,
+            );
+            let defaults = crate::core::settings::HotkeySettings::default();
+            let current = [
+                (
+                    s.hotkeys.convert_last_word.clone(),
+                    defaults.convert_last_word,
+                ),
+                (
+                    s.hotkeys.convert_selection.clone(),
+                    defaults.convert_selection,
+                ),
+                (s.hotkeys.switch_layout.clone(), defaults.switch_layout),
+                (
+                    s.hotkeys.toggle_autoreplace.clone(),
+                    defaults.toggle_autoreplace,
+                ),
+                (s.hotkeys.check_spelling.clone(), defaults.check_spelling),
+                (s.hotkeys.ai_correct.clone(), defaults.ai_correct),
+                (s.hotkeys.check_typos.clone(), defaults.check_typos),
+            ];
+            for (i, (value, default)) in current.iter().enumerate() {
+                let text = value
+                    .clone()
+                    .or_else(|| default.clone())
+                    .unwrap_or_default();
+                label(&format!("{}:", HOTKEY_FIELDS[i]), hwnd, &mut y);
+                let h = edit(&text, hwnd, &mut y);
+                self.hotkey_edits.push((i as u16, h));
+            }
+
+            // --- онлайн-проверка ---
+            label("Сервис проверки (yandex | languagetool):", hwnd, &mut y);
+            self.service_edit = edit(&s.spellcheck.service, hwnd, &mut y);
+            label("URL LanguageTool (свой сервер):", hwnd, &mut y);
+            self.lt_url_edit = edit(&s.spellcheck.languagetool_url, hwnd, &mut y);
+            self.lt_style_check = check(
+                "Отключать стилистические правила LanguageTool",
+                hwnd,
+                &mut y,
+                s.spellcheck.languagetool_disable_style,
+            );
+            label("Язык проверки (auto | ru | en):", hwnd, &mut y);
+            self.lang_edit = edit(&s.spellcheck.language, hwnd, &mut y);
+
+            // --- AI-подключение (активный профиль) ---
+            let active = s.ai.active().cloned();
+            label(
+                "AI: провайдер (ollama | openrouter | groq | custom):",
+                hwnd,
+                &mut y,
+            );
+            self.ai_provider_edit = edit(
+                &active
+                    .as_ref()
+                    .map(|p| p.provider.clone())
+                    .unwrap_or_default(),
+                hwnd,
+                &mut y,
+            );
+            label("AI: базовый URL (пусто — пресет провайдера):", hwnd, &mut y);
+            self.ai_base_url_edit = edit(
+                &active
+                    .as_ref()
+                    .map(|p| p.base_url.clone())
+                    .unwrap_or_default(),
+                hwnd,
+                &mut y,
+            );
+            label("AI: модель:", hwnd, &mut y);
+            self.ai_model_edit = edit(
+                &active.as_ref().map(|p| p.model.clone()).unwrap_or_default(),
+                hwnd,
+                &mut y,
+            );
+            label("AI: запасные модели (по строке):", hwnd, &mut y);
+            let fallback = active
+                .as_ref()
+                .map(|p| p.fallback_models.join("\r\n"))
+                .unwrap_or_default();
+            self.ai_fallback_edit = edit(&fallback, hwnd, &mut y);
+            label("AI: таймаут, сек:", hwnd, &mut y);
+            self.ai_timeout_edit = edit(
+                &active.map(|p| p.timeout_s.to_string()).unwrap_or_default(),
+                hwnd,
+                &mut y,
+            );
+
+            // --- исключения ---
+            label(
+                "Приложения-исключения (имена exe, по строке):",
+                hwnd,
+                &mut y,
+            );
+            self.excluded_apps_edit = edit(&s.excluded_apps.join("\r\n"), hwnd, &mut y);
+            label("Слова-исключения (по строке):", hwnd, &mut y);
+            self.excluded_words_edit = edit(&s.excluded_words.join("\r\n"), hwnd, &mut y);
+
+            // --- словари ---
+            label(
+                "Каталог пользовательских словарей (en.txt/ru.txt):",
+                hwnd,
+                &mut y,
+            );
+            self.dict_dir_edit = edit(&s.dict_dir, hwnd, &mut y);
+
+            // --- шаблоны ---
+            label(
+                "Шаблоны: «Имя | текст с {date}/{time} | хоткей» по строке:",
+                hwnd,
+                &mut y,
+            );
+            let templates = s
+                .templates
+                .iter()
+                .map(|t| match &t.hotkey {
+                    Some(h) => format!("{} | {} | {}", t.name, t.body, h),
+                    None => format!("{} | {}", t.name, t.body),
+                })
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            self.templates_edit = edit(&templates, hwnd, &mut y);
+
+            // --- буфер обмена ---
+            label("История буфера обмена: макс. записей:", hwnd, &mut y);
+            self.clipboard_max_edit = edit(&s.clipboard.max_entries.to_string(), hwnd, &mut y);
+
+            // --- кнопки ---
+            let save: Vec<u16> = "Сохранить".encode_utf16().chain([0]).collect();
+            CreateWindowExW(
+                0,
+                button_control(),
+                save.as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                380,
+                y + 10,
+                80,
+                28,
+                hwnd,
+                Self::BTN_SAVE as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            let cancel: Vec<u16> = "Отмена".encode_utf16().chain([0]).collect();
+            CreateWindowExW(
+                0,
+                button_control(),
+                cancel.as_ptr(),
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                465,
+                y + 10,
+                75,
+                28,
+                hwnd,
+                Self::BTN_CANCEL as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+        match cmd {
+            Self::BTN_SAVE => {
+                self.saved = true;
+                close_active();
+            }
+            Self::BTN_CANCEL => {
+                self.saved = false;
+                close_active();
+            }
+            _ => {}
+        }
+    }
+
+    fn result(self) -> Option<Settings> {
+        if self.saved {
+            Some(self.collect())
+        } else {
+            None
+        }
+    }
+}
+
+// --- окно буфера обмена и шаблонов (задача 18) ---
+
+/// Окно истории копирований и шаблонов: строки-записи с действиями.
+///
+/// Список отображается многострочным Edit (readonly): каждая строка —
+/// предпросмотр записи с идентификатором. Действие применяется к первой
+/// строке-записи (выделение в Edit — номер строки: читаем и применяем).
+/// Изображения показываются подписью «изображение WxH».
+struct ClipboardDialog {
+    /// Снимок записей на момент «Обновить».
+    entries: Vec<crate::win::clipboard::HistoryEntry>,
+    /// Шаблоны на момент открытия.
+    templates: Vec<crate::core::templates::TemplateEntry>,
+    hwnd: HWND,
+    list_view: HWND,
+    search_edit: HWND,
+    templates_view: HWND,
+}
+
+/// Число-«id» из начала строки списка (`"123  текст"` → 123).
+fn parse_entry_id(line: &str) -> Option<u64> {
+    line.split_whitespace().next()?.parse().ok()
+}
+
+impl ClipboardDialog {
+    fn new(runtime: &crate::runtime::Runtime) -> Self {
+        Self {
+            entries: runtime.clipboard_history(),
+            templates: runtime.templates(),
+            hwnd: std::ptr::null_mut(),
+            list_view: std::ptr::null_mut(),
+            search_edit: std::ptr::null_mut(),
+            templates_view: std::ptr::null_mut(),
+        }
+    }
+
+    const BTN_REFRESH: i32 = 101;
+    const BTN_PASTE: i32 = 102;
+    const BTN_PIN: i32 = 103;
+    const BTN_DELETE: i32 = 104;
+    const BTN_CLEAR: i32 = 105;
+    const BTN_TEMPLATE: i32 = 106;
+    const SEARCH_EDIT: i32 = 110;
+
+    /// Перечитать список записей в Edit.
+    fn refresh_entries(&mut self, query: &str) {
+        let shown: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                query.is_empty() || e.preview(80).to_lowercase().contains(&query.to_lowercase())
+            })
+            .map(|e| format!("{} {}", e.id, e.preview(80)))
+            .collect();
+        let text = shown.join("\r\n");
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe { SetWindowTextW(self.list_view, wide.as_ptr()) };
+    }
+
+    /// Перечитать список шаблонов.
+    fn refresh_templates(&mut self) {
+        let text: String = self
+            .templates
+            .iter()
+            .map(|t| {
+                let hk = t
+                    .hotkey
+                    .as_deref()
+                    .map(|h| format!(" [{h}]"))
+                    .unwrap_or_default();
+                let body: String = t.body.chars().take(60).collect();
+                format!("{}{hk} — {body}", t.name)
+            })
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        unsafe { SetWindowTextW(self.templates_view, wide.as_ptr()) };
+    }
+
+    /// Номер выделенной строки многострочного Edit (0-based) или `None`.
+    fn selected_line(hwnd_edit: HWND) -> Option<usize> {
+        unsafe {
+            // EM_GETSEL: wParam=start, lParam=end (для readonly Edit)
+            let mut start: DWORD = 0;
+            let mut end: DWORD = 0;
+            SendMessageW(
+                hwnd_edit,
+                0x00B0, // EM_GETSEL
+                &mut start as *mut DWORD as WPARAM,
+                &mut end as *mut DWORD as LPARAM,
+            );
+            if start == 0 && end == 0 {
+                // ничего не выделено — берём первую строку
+                return Some(0);
+            }
+            // строка = число символов \n до start
+            let len = GetWindowTextLengthW(hwnd_edit) as usize;
+            let mut buf = vec![0u16; len + 1];
+            GetWindowTextW(hwnd_edit, buf.as_mut_ptr(), buf.len() as i32);
+            let text =
+                String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(len)]);
+            let byte = (start as usize).min(text.len());
+            Some(text[..byte].matches('\n').count())
+        }
+    }
+
+    /// Текст выделенной строки списка.
+    fn selected_entry_line(&self) -> Option<String> {
+        let index = Self::selected_line(self.list_view)?;
+        self.entries
+            .get(index)
+            .map(|e| format!("{} {}", e.id, e.preview(80)))
+    }
+}
+
+impl DialogImpl for ClipboardDialog {
+    const CLASS: &'static str = "PswClipboardDlg";
+    type Output = ();
+
+    fn title_size(&self) -> (String, i32, i32) {
+        ("Буфер обмена и шаблоны".into(), 560, 420)
+    }
+
+    fn build(&mut self, hwnd: HWND) {
+        self.hwnd = hwnd;
+        unsafe {
+            let hinstance = GetModuleHandleW(std::ptr::null_mut());
+            let mut y = 10;
+            // поиск
+            let search_label: Vec<u16> =
+                "Поиск:".encode_utf16().chain(std::iter::once(0)).collect();
+            CreateWindowExW(
+                0,
+                static_control(),
+                search_label.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                y,
+                60,
+                20,
+                hwnd,
+                0 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            self.search_edit = CreateWindowExW(
+                0,
+                edit_control(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                70,
+                y,
+                200,
+                22,
+                hwnd,
+                Self::SEARCH_EDIT as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            y += 30;
+            // список истории
+            let list_label: Vec<u16> = "История (строка = запись):"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                static_control(),
+                list_label.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                y,
+                530,
+                20,
+                hwnd,
+                0 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            y += 24;
+            self.list_view = CreateWindowExW(
+                0,
+                edit_control(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY,
+                10,
+                y,
+                530,
+                200,
+                hwnd,
+                0 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            y += 210;
+            // кнопки
+            let mut x = 10;
+            let button = |text: &str, id: i32, x: &mut i32, y: i32| -> HWND {
+                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let h = CreateWindowExW(
+                    0,
+                    button_control(),
+                    wide.as_ptr(),
+                    WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON | WS_TABSTOP,
+                    *x,
+                    y,
+                    90,
+                    26,
+                    hwnd,
+                    id as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                *x += 95;
+                h
+            };
+            let _ = button("Обновить", Self::BTN_REFRESH, &mut x, y);
+            let _ = button("Вставить", Self::BTN_PASTE, &mut x, y);
+            let _ = button("Закрепить", Self::BTN_PIN, &mut x, y);
+            let _ = button("Удалить", Self::BTN_DELETE, &mut x, y);
+            let _ = button("Очистить", Self::BTN_CLEAR, &mut x, y);
+            let _ = button("Вставить шаблон", Self::BTN_TEMPLATE, &mut x, y);
+            y += 34;
+            // шаблоны
+            let tpl_label: Vec<u16> = "Шаблоны (подстановки {date}/{time}/{datetime}):"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            CreateWindowExW(
+                0,
+                static_control(),
+                tpl_label.as_ptr(),
+                WS_CHILD | WS_VISIBLE,
+                10,
+                y,
+                530,
+                20,
+                hwnd,
+                0 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            y += 24;
+            self.templates_view = CreateWindowExW(
+                0,
+                edit_control(),
+                std::ptr::null(),
+                WS_CHILD | WS_VISIBLE | WS_BORDER | ES_MULTILINE | ES_READONLY,
+                10,
+                y,
+                530,
+                60,
+                hwnd,
+                0 as HANDLE,
+                hinstance,
+                std::ptr::null_mut(),
+            );
+            self.refresh_entries("");
+            self.refresh_templates();
+        }
+    }
+
+    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+        // строки-записи берём прямо из окна (id в начале строки)
+        let entry_id = self
+            .selected_entry_line()
+            .as_deref()
+            .and_then(parse_entry_id);
+        // Runtime недоступен из диалога напрямую — действия через поле не
+        // хранятся: окно вызывалось с runtime, но колбэк перекрыт TLS-моделью.
+        // Поэтому действия окна выполняются через записанный указатель
+        // (см. ClipboardRuntime ниже — упрощённо через глобальную функцию).
+        match cmd {
+            Self::BTN_PASTE => paste_entry_by_id(entry_id),
+            Self::BTN_PIN => {
+                if let Some(id) = entry_id {
+                    toggle_pin_by_id(id);
+                    self.entries = refresh_entries_snapshot();
+                    self.refresh_entries("");
+                }
+            }
+            Self::BTN_DELETE => {
+                if let Some(id) = entry_id {
+                    delete_entry_by_id(id);
+                    self.entries = refresh_entries_snapshot();
+                    self.refresh_entries("");
+                }
+            }
+            Self::BTN_CLEAR => {
+                clear_history();
+                self.entries = refresh_entries_snapshot();
+                self.refresh_entries("");
+            }
+            Self::BTN_REFRESH => {
+                let query = SettingsDialog::edit_text(self.search_edit);
+                self.entries = refresh_entries_snapshot();
+                self.refresh_entries(&query);
+            }
+            Self::BTN_TEMPLATE => {
+                if let Some(line) = Self::selected_line_string(self.templates_view) {
+                    if let Some(name) = line.split(' ').next() {
+                        insert_template_by_name(name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn result(self) {}
+}
+
+impl ClipboardDialog {
+    /// Текст выделенной строки любого многострочного Edit.
+    fn selected_line_string(edit: HWND) -> Option<String> {
+        let index = Self::selected_line(edit)?;
+        let len = unsafe { GetWindowTextLengthW(edit) } as usize;
+        if len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; len + 1];
+        unsafe { GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32) };
+        let text =
+            String::from_utf16_lossy(&buf[..buf.iter().position(|&c| c == 0).unwrap_or(len)]);
+        text.lines().nth(index).map(String::from)
+    }
+}
+
+// --- мост к runtime окна буфера обмена ---
+//
+// Окно создано в потоке трея и держит `&Runtime` только в момент вызова
+// `clipboard_window`; для кнопок runtime доступен через глобальный
+// указатель, установленный на время работы окна (устанавливает вызывающий
+// код — `clipboard_window`).
+
+static CLIPBOARD_RUNTIME: Mutex<Option<RuntimePtr>> = Mutex::new(None);
+
+/// Обёртка-`Send` для указателя на runtime (живёт, пока окно открыто).
+#[derive(Clone, Copy)]
+struct RuntimePtr(*const crate::runtime::Runtime);
+unsafe impl Send for RuntimePtr {}
+
+/// Установить runtime окна буфера (на время работы окна).
+unsafe fn set_clipboard_runtime(runtime: *const crate::runtime::Runtime) {
+    if let Ok(mut slot) = CLIPBOARD_RUNTIME.lock() {
+        *slot = Some(RuntimePtr(runtime));
+    }
+}
+
+/// Достать runtime окна буфера (небезопасно: живёт, пока окно открыто).
+fn with_clipboard_runtime<R>(f: impl FnOnce(&crate::runtime::Runtime) -> R) -> Option<R> {
+    let ptr = CLIPBOARD_RUNTIME.lock().ok().and_then(|s| s.map(|p| p.0))?;
+    // безопасно: указатель живёт, пока `clipboard_window` на стеке
+    Some(f(unsafe { &*ptr }))
+}
+
+fn refresh_entries_snapshot() -> Vec<crate::win::clipboard::HistoryEntry> {
+    with_clipboard_runtime(|r| r.clipboard_history()).unwrap_or_default()
+}
+
+fn paste_entry_by_id(id: Option<u64>) {
+    if let Some(id) = id {
+        with_clipboard_runtime(|r| r.paste_clipboard_entry(id));
+    }
+}
+
+fn toggle_pin_by_id(id: u64) {
+    with_clipboard_runtime(|r| r.toggle_clipboard_pin(id));
+}
+
+fn delete_entry_by_id(id: u64) {
+    with_clipboard_runtime(|r| r.delete_clipboard_entry(id));
+}
+
+fn clear_history() {
+    with_clipboard_runtime(|r| r.clear_clipboard_history());
+}
+
+fn insert_template_by_name(name: &str) {
+    with_clipboard_runtime(|r| r.insert_template_by_name(name));
+}
+
+/// Открыть окно с установленным runtime-мостом (для кнопок списка).
+pub(crate) fn clipboard_window_with_runtime(runtime: &crate::runtime::Runtime) {
+    unsafe { set_clipboard_runtime(runtime as *const _) };
+    let runner = DialogRunner::new(ClipboardDialog::new(runtime));
+    runner.run();
+    // мост снят: указатель больше не используется
+    if let Ok(mut slot) = CLIPBOARD_RUNTIME.lock() {
+        *slot = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn class_name_wide_makes_null_terminated() {
+        let p = to_wide("Button");
+        unsafe {
+            let mut len = 0usize;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            assert_eq!(len, 6);
+        }
+    }
+
+    #[test]
+    fn control_classes_distinct() {
+        assert_ne!(static_control() as usize, button_control() as usize);
+        assert_ne!(edit_control() as usize, button_control() as usize);
+    }
+}

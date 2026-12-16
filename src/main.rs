@@ -183,26 +183,130 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
 /// Запустить приложение: хук клавиатуры + автозамена + горячие клавиши.
 ///
 /// Только Windows (на других платформах хук запустить нельзя — сообщение об
-/// ошибке). Работает до Ctrl+C.
+/// ошибке). Работает до выхода из трея или Ctrl+C. `--no-ui` — консольный
+/// режим без трея (правки применяются без окна подтверждения).
 fn cmd_run(args: &[String]) -> Result<(), String> {
-    let settings_path = if args.iter().any(|a| a == "--default-settings") {
-        None // не сохранять ничего на диск
-    } else {
-        Some(pswitcher::core::settings::default_settings_path())
-    };
-    let settings = match &settings_path {
-        Some(path) => pswitcher::core::settings::Settings::load(path),
-        None => pswitcher::core::settings::Settings::default(),
-    };
-    let mut runtime = pswitcher::runtime::Runtime::new(
-        settings,
-        pswitcher::runtime::RuntimePorts::default_windows(),
-        settings_path,
-    );
-    runtime.start().map_err(|e| e.to_string())?;
-    println!("pswitch: запущено (Ctrl+C — выход)");
-    loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        Err("хук клавиатуры доступен только на Windows".into())
+    }
+    #[cfg(windows)]
+    {
+        use std::sync::Arc;
+
+        let no_ui = args.iter().any(|a| a == "--no-ui");
+        let settings_path = if args.iter().any(|a| a == "--default-settings") {
+            None // не сохранять ничего на диск
+        } else {
+            Some(pswitcher::core::settings::default_settings_path())
+        };
+        let settings = match &settings_path {
+            Some(path) => pswitcher::core::settings::Settings::load(path),
+            None => pswitcher::core::settings::Settings::default(),
+        };
+        let mut runtime = pswitcher::runtime::Runtime::new(
+            settings,
+            pswitcher::runtime::RuntimePorts::default_windows(),
+            settings_path,
+        );
+        runtime.start().map_err(|e| e.to_string())?;
+        if no_ui {
+            println!("pswitch: запущено (Ctrl+C — выход, без UI)");
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        }
+        // UI (этап 5): трей + опрос буфера обмена; правки — через окно
+        // подтверждения, авто-применение выключаем
+        pswitcher::runtime::set_ui_fallback(false);
+        println!("pswitch: запущено (трей; «Выход» в меню — остановка)");
+
+        // Runtime за Arc: поток опроса буфера обращается к нему параллельно
+        // циклу трея; трей крутится в главном потоке.
+        let runtime = Arc::new(runtime);
+
+        // --- опрос буфера обмена (история копирований) ---
+        {
+            let runtime = Arc::clone(&runtime);
+            std::thread::Builder::new()
+                .name("pswitch-clipboard-poll".into())
+                .spawn(move || {
+                    loop {
+                        let ms = runtime.settings().clipboard.poll_interval_ms;
+                        if runtime.settings().clipboard.history_enabled {
+                            runtime.record_clipboard();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(u64::from(
+                            ms.max(250),
+                        )));
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+        }
+
+        // --- трей: message loop в главном потоке, до «Выход» ---
+        let sources = pswitcher::win::tray::TraySources {
+            layout: {
+                let r = Arc::clone(&runtime);
+                Box::new(move || r.current_layout())
+            },
+            enabled: {
+                let r = Arc::clone(&runtime);
+                Box::new(move || r.settings().autoreplace_enabled)
+            },
+            settings: {
+                let r = Arc::clone(&runtime);
+                Box::new(move || r.settings())
+            },
+            last_word: {
+                let r = Arc::clone(&runtime);
+                Box::new(move || r.last_word())
+            },
+            action: {
+                let r = Arc::clone(&runtime);
+                Box::new(move |action: &str| tray_action(&r, action))
+            },
+        };
+        let _quit = pswitcher::win::tray::Tray::run(sources, 700);
+
+        // аккуратная остановка: остановить опрос (поток завершится сам,
+        // это демон-опрос), снять хук
+        let runtime = Arc::try_unwrap(runtime).ok();
+        let mut runtime = runtime.expect("runtime освободился после трея");
+        runtime.stop();
+        println!("pswitch: остановлено");
+        Ok(())
+    }
+}
+
+/// Действия меню трея (только Windows).
+#[cfg(windows)]
+fn tray_action(runtime: &pswitcher::runtime::Runtime, action: &str) {
+    match action {
+        "tray:toggle_autoreplace" => {
+            let mut settings = runtime.settings();
+            settings.autoreplace_enabled = !settings.autoreplace_enabled;
+            runtime.apply_settings(settings);
+        }
+        "tray:exclude_word" => {
+            if let Some(word) = runtime.last_word() {
+                runtime.add_word_to_exclusions(&word);
+            }
+        }
+        "tray:settings" => {
+            // окно настроек (задача 16): вернуть изменённые — применить
+            if let Some(new_settings) = pswitcher::win::dialogs::edit_settings(&runtime.settings())
+            {
+                runtime.apply_settings(new_settings);
+            }
+        }
+        "tray:clipboard" => {
+            // окно буфера обмена и шаблонов (задача 18)
+            pswitcher::win::dialogs::clipboard_window(runtime);
+        }
+        // действия ядра (как хоткеи): конвертация, смена раскладки, проверки
+        _ => runtime.fire_action(action),
     }
 }
 

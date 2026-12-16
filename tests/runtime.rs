@@ -71,6 +71,13 @@ fn fake_ports(fake: &Fake) -> RuntimePorts {
             let f = clone(fake);
             Box::new(move || f.lock().unwrap().process.clone())
         },
+        confirm_edits: Box::new(|_original, _edits, _warning| {
+            // фейк окна подтверждения: без UI правки не подтверждаются
+            None
+        }),
+        local_moment: {
+            Box::new(|| pswitcher::core::templates::Moment::new("31.12.2026", "23:59"))
+        },
     }
 }
 
@@ -326,7 +333,7 @@ fn excluded_word_not_converted() {
 #[test]
 fn add_word_to_exclusions_applies_immediately() {
     let fake = fake();
-    let mut runtime = default_runtime(&fake);
+    let runtime = default_runtime(&fake);
     type_word(&fake, &runtime, "ghbdtn");
     assert_eq!(replaced(&fake).len(), 1);
     fake.lock().unwrap().replaced.clear();
@@ -347,7 +354,7 @@ fn add_word_to_exclusions_applies_immediately() {
 #[test]
 fn apply_settings_rebuilds_hotkeys() {
     let fake = fake();
-    let mut runtime = default_runtime(&fake);
+    let runtime = default_runtime(&fake);
 
     let mut settings = Settings::default();
     settings.hotkeys.convert_last_word = Some("F9".into());

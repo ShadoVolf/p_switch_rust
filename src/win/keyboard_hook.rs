@@ -221,7 +221,10 @@ fn feed(shared: &Shared, kind: EventKind, vk: u16) -> Option<Vec<u16>> {
 }
 
 /// Обработчик события хука: `(событие, VK слова по разделителю | None)`.
-type OnEvent = Box<dyn FnMut(&KeyEvent, Option<&[u16]>) + Send>;
+///
+/// `Send + Sync`: Runtime держит хук за `Arc` (трей/опрос буфера обращаются
+/// к нему из своих потоков), а колбэк живёт внутри хука.
+type OnEvent = Box<dyn FnMut(&KeyEvent, Option<&[u16]>) + Send + Sync>;
 
 /// Ошибка запуска хука.
 #[derive(Debug)]
@@ -300,7 +303,7 @@ impl KeyboardHook {
     /// Обработчик событий хука.
     pub fn on_event<F>(mut self, f: F) -> Self
     where
-        F: FnMut(&KeyEvent, Option<&[u16]>) + Send + 'static,
+        F: FnMut(&KeyEvent, Option<&[u16]>) + Send + Sync + 'static,
     {
         self.on_event = Some(Box::new(f));
         self
