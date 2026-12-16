@@ -32,6 +32,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "case" => cmd_case(rest),
         "translit" => cmd_translit(rest),
         "diff" => cmd_diff(rest),
+        "run" => cmd_run(rest),
         "help" | "--help" | "-h" => {
             print_usage();
             Ok(())
@@ -179,6 +180,32 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Запустить приложение: хук клавиатуры + автозамена + горячие клавиши.
+///
+/// Только Windows (на других платформах хук запустить нельзя — сообщение об
+/// ошибке). Работает до Ctrl+C.
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let settings_path = if args.iter().any(|a| a == "--default-settings") {
+        None // не сохранять ничего на диск
+    } else {
+        Some(pswitcher::core::settings::default_settings_path())
+    };
+    let settings = match &settings_path {
+        Some(path) => pswitcher::core::settings::Settings::load(path),
+        None => pswitcher::core::settings::Settings::default(),
+    };
+    let mut runtime = pswitcher::runtime::Runtime::new(
+        settings,
+        pswitcher::runtime::RuntimePorts::default_windows(),
+        settings_path,
+    );
+    runtime.start().map_err(|e| e.to_string())?;
+    println!("pswitch: запущено (Ctrl+C — выход)");
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 fn usage_text() -> String {
     format!(
         "pswitch {} — ядро P_Switcher (Rust): раскладка, детектор, текстовые операции\n\
@@ -191,6 +218,7 @@ fn usage_text() -> String {
          \x20 case <РЕЖИМ> <ТЕКСТ>              Регистр: upper|lower|sentence|title|invert\n\
          \x20 translit <ТЕКСТ> [--to en|ru]     Транслит ГОСТ 7.79-2000 (система Б)\n\
          \x20 diff <ОРИГИНАЛ> <ИСПРАВЛЕННЫЙ>    Пословный дифф правок\n\
+         \x20 run [--default-settings]          Запустить приложение (только Windows)\n\
          \x20 help | version                    Справка | версия\n",
         env!("CARGO_PKG_VERSION")
     )

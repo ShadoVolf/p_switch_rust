@@ -15,74 +15,11 @@ use std::sync::{Arc, Mutex};
 /// Маркер в `dwExtraInfo` наших синтетических событий: `'PSWH'`.
 pub const INJECTED_MARKER: usize = 0x5053_5748;
 
-/// Python-семантика `str.isupper`: все cased-символы заглавные и есть хотя бы
-/// один cased-символ.
-fn py_isupper(s: &str) -> bool {
-    let mut cased = false;
-    for ch in s.chars() {
-        if ch.is_lowercase() {
-            return false;
-        }
-        if ch.is_uppercase() {
-            cased = true;
-        }
-    }
-    cased
-}
-
-/// Python-семантика `str.islower`.
-fn py_islower(s: &str) -> bool {
-    let mut cased = false;
-    for ch in s.chars() {
-        if ch.is_uppercase() {
-            return false;
-        }
-        if ch.is_lowercase() {
-            cased = true;
-        }
-    }
-    cased
-}
-
 /// Перенести регистр с `source` на `target` (посимвольно, насколько возможно).
 ///
-/// Если source целиком UPPER / lower / Title — применяем тот же режим.
-/// Иначе — посимвольное сопоставление.
-pub fn apply_case_pattern(source: &str, target: &str) -> String {
-    if source.is_empty() || target.is_empty() {
-        return target.to_string();
-    }
-    if py_isupper(source) {
-        return target.to_uppercase();
-    }
-    if py_islower(source) {
-        return target.to_lowercase();
-    }
-    let src: Vec<char> = source.chars().collect();
-    let tgt: Vec<char> = target.chars().collect();
-    // title-like: первая буква заглавная, остальные строчные
-    let rest_is_lower: String = src[1..].iter().collect();
-    if src[0].is_uppercase() && py_islower(&rest_is_lower) {
-        let mut out = String::with_capacity(target.len());
-        out.extend(tgt[0].to_uppercase());
-        out.push_str(&tgt[1..].iter().collect::<String>().to_lowercase());
-        return out;
-    }
-    // посимвольно
-    let mut out = String::with_capacity(target.len());
-    for (i, &ch) in tgt.iter().enumerate() {
-        if i < src.len() {
-            if src[i].is_uppercase() {
-                out.extend(ch.to_uppercase());
-            } else {
-                out.extend(ch.to_lowercase());
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+/// Реализация перенесена в ядро ([`apply_case_from_source`] — она нужна
+/// автозамене и офлайн-проверке опечаток); здесь реэкспорт для совместимости.
+pub use crate::core::case::apply_case_from_source as apply_case_pattern;
 
 /// Сессия замены слова с возможностью отмены.
 ///
