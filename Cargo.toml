@@ -1,6 +1,6 @@
 [package]
 name = "p-switcher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Автопереключение раскладки клавиатуры для Windows 10/11 x64 — Rust-порт P_Switcher"

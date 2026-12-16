@@ -39,5 +39,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Stage 5 — UI and clipboard history
+        shell: bash
+        run: |
+          cargo test --lib ui::tests::
+          cargo test --test clipboard_history
+      - name: Stage 6 — reliability and privacy
+        shell: bash
+        run: |
+          cargo test --lib core::logging::tests::
+          cargo test --test core_edge logging_
+      - name: Stage 6 — Windows hook shutdown
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo test --test win_smoke hook_start_stop
       - name: Tests
         run: cargo test --all
