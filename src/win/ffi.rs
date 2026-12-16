@@ -28,6 +28,8 @@ pub type HKL = *mut c_void;
 pub type HGLOBAL = *mut c_void;
 pub type LPWSTR = *mut u16;
 pub type LPCWSTR = *const u16;
+pub type HINTERNET = *mut c_void;
+pub type INTERNET_PORT = u16;
 
 /// Тип хук-процедуры `SetWindowsHookExW`.
 pub type HOOKPROC = Option<unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT>;
@@ -139,6 +141,15 @@ pub const LANG_RU_RU: u32 = 0x0419;
 pub const HKL_EN_US: usize = 0x0409_0409;
 pub const HKL_RU_RU: usize = 0x0419_0419;
 
+// --- WinHTTP ---
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
+pub const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
+pub const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
+pub const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+pub const WINHTTP_QUERY_RAW_HEADERS_CRLF: DWORD = 22;
+pub const INTERNET_DEFAULT_HTTPS_PORT: INTERNET_PORT = 443;
+pub const INTERNET_DEFAULT_HTTP_PORT: INTERNET_PORT = 80;
+
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn SetWindowsHookExW(
@@ -167,6 +178,61 @@ unsafe extern "system" {
     pub fn GetForegroundWindow() -> HWND;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn GetKeyboardLayout(idThread: DWORD) -> HKL;
+}
+
+#[link(name = "winhttp")]
+unsafe extern "system" {
+    pub fn WinHttpOpen(
+        pszAgentW: LPCWSTR,
+        dwAccessType: DWORD,
+        pszProxyW: LPCWSTR,
+        pszProxyBypassW: LPCWSTR,
+        dwFlags: DWORD,
+    ) -> HINTERNET;
+    pub fn WinHttpCloseHandle(hInternet: HINTERNET) -> BOOL;
+    pub fn WinHttpConnect(
+        hSession: HINTERNET,
+        pswzServerName: LPCWSTR,
+        nServerPort: INTERNET_PORT,
+        dwReserved: DWORD,
+    ) -> HINTERNET;
+    pub fn WinHttpOpenRequest(
+        hConnect: HINTERNET,
+        pwszVerb: LPCWSTR,
+        pwszObjectName: LPCWSTR,
+        pwszVersion: LPCWSTR,
+        pwszReferer: LPCWSTR,
+        ppwszAcceptTypes: *const LPCWSTR,
+        dwFlags: DWORD,
+    ) -> HINTERNET;
+    pub fn WinHttpSendRequest(
+        hRequest: HINTERNET,
+        pwszHeaders: LPCWSTR,
+        dwHeadersLength: DWORD,
+        lpOptional: *const c_void,
+        dwOptionalLength: DWORD,
+        dwTotalLength: DWORD,
+        dwContext: usize,
+    ) -> BOOL;
+    pub fn WinHttpReceiveResponse(hRequest: HINTERNET, lpReserved: *const c_void) -> BOOL;
+    pub fn WinHttpQueryHeaders(
+        hRequest: HINTERNET,
+        dwInfoLevel: DWORD,
+        pwszName: LPCWSTR,
+        lpBuffer: *mut c_void,
+        lpdwBufferLength: *mut DWORD,
+        lpdwIndex: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpReadData(
+        hRequest: HINTERNET,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: DWORD,
+        lpdwNumberOfBytesRead: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpQueryDataAvailable(
+        hRequest: HINTERNET,
+        lpdwNumberOfBytesAvailable: *mut DWORD,
+    ) -> BOOL;
 }
 
 #[link(name = "kernel32")]

@@ -1,5 +1,6 @@
 //! Windows-слой: хук клавиатуры, эмуляция ввода, буфер обмена, переключение
-//! раскладки, ручные операции над выделением.
+//! раскладки, ручные операции над выделением, HTTP-транспорт (WinHTTP),
+//! DPAPI-шифрование ключей.
 //!
 //! Чистая логика ([`WordBuffer`](keyboard_hook::WordBuffer),
 //! [`ClipboardHistory`](clipboard::ClipboardHistory),
@@ -9,8 +10,10 @@
 //! Никакой логики принятия решений в win-слое нет.
 
 pub mod clipboard;
+pub mod dpapi;
 #[cfg(windows)]
 pub mod ffi;
+pub mod http;
 pub mod keyboard_hook;
 pub mod layout_switch;
 pub mod manual_ops;

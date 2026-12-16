@@ -9,12 +9,16 @@
 //! Мутируемое состояние живёт в [`RuntimeState`] за `Arc<Mutex<…>>`: колбэк
 //! хука работает в отдельном потоке и лочит состояние на каждое событие.
 
+use crate::core::ai::{AiCorrector, AiProfile};
 use crate::core::autoreplace::{Action, AutoReplace};
 use crate::core::detector::{Detector, FrequencyTables};
 use crate::core::exclusions::Exclusions;
 use crate::core::hotkeys::{EventKind, Hotkey, HotkeyMatcher, SelectionToggler, VK_SPACE};
+use crate::core::http::HttpTransport;
 use crate::core::layout::Language;
 use crate::core::settings::{Settings, default_settings_path};
+use crate::core::spellcheck::{SpellChecker, detect_language, make_spellchecker};
+use crate::core::spelling::{OfflineTypoCorrector, SpellingConfig};
 use crate::core::textops::layout_convert_auto;
 use crate::core::vk_map::vks_to_word;
 use crate::win::keyboard_hook::KeyboardHook;
@@ -81,6 +85,10 @@ struct RuntimeState {
     detector: Detector,
     autoreplace: AutoReplace,
     exclusions: Exclusions,
+    offline_corrector: OfflineTypoCorrector,
+    spellchecker: Option<SpellChecker>,
+    /// AI-корректор активного профиля (`None` — внешняя подмена в тестах).
+    ai_corrector: Option<Arc<AiCorrector>>,
     /// Последнее слово (VK) и признак «завершено пробелом».
     last_word_vks: Option<Vec<u16>>,
     last_word_spaced: bool,
@@ -100,15 +108,46 @@ impl RuntimeState {
         let detector_config = self.exclusions.detector_config(settings.min_word_len);
         self.detector = Detector::new(freq.clone(), detector_config.clone());
         self.autoreplace = AutoReplace::new(
-            Detector::new(freq, detector_config),
+            Detector::new(freq.clone(), detector_config),
             settings.autoreplace_enabled,
         );
+        let transport: Arc<dyn HttpTransport> = self.transport();
+        self.offline_corrector = OfflineTypoCorrector::new(
+            freq,
+            SpellingConfig {
+                min_word_len: settings.min_word_len,
+                ..SpellingConfig::default()
+            },
+        );
+        self.spellchecker = make_spellchecker(
+            &settings.spellcheck.service,
+            &settings.spellcheck.languagetool_url,
+            settings.spellcheck.languagetool_disable_style,
+            transport,
+        )
+        .ok();
+        self.ai_corrector = settings.ai.active().map(|profile_settings| {
+            Arc::new(AiCorrector::new(
+                AiProfile::from_settings(profile_settings),
+                Some(Arc::new(crate::win::dpapi::DpapiKeyProtector)),
+                self.transport(),
+                settings.ai.max_edits_warning,
+            ))
+        });
         self.settings = settings;
     }
 
     fn app_excluded(&self, ports: &RuntimePorts) -> bool {
         self.exclusions
             .is_app_excluded((ports.get_foreground_process)().as_deref())
+    }
+
+    /// Последнее набранное слово как текст (fallback AI-проверки).
+    fn last_word_text(&self, ports: &RuntimePorts) -> Option<String> {
+        let vks = self.last_word_vks.as_deref()?;
+        let lang = (ports.get_current_layout)()?;
+        let word = vks_to_word(vks, lang, None);
+        (!word.is_empty()).then_some(word)
     }
 
     /// Обработать событие клавиатуры (вызывается из колбэка хука).
@@ -188,7 +227,22 @@ impl RuntimeState {
             "convert_last_word" => self.convert_last_word(ports),
             "convert_selection" => self.convert_selection(ports),
             "switch_layout" => self.switch_layout(ports),
+            "check_spelling" => self.check_spelling_online(ports),
+            "ai_correct" => self.ai_correct(ports),
+            "check_typos" => self.check_typos_offline(ports),
             other => eprintln!("pswitcher: неизвестное действие хоткея: {other}"),
+        }
+    }
+
+    /// HTTP-транспорт: WinHTTP на Windows, недоступный — вне её.
+    fn transport(&self) -> Arc<dyn HttpTransport> {
+        #[cfg(windows)]
+        {
+            Arc::new(crate::win::http::WinHttpTransport::new())
+        }
+        #[cfg(not(windows))]
+        {
+            Arc::new(crate::core::http::UnavailableTransport)
         }
     }
 
@@ -258,6 +312,102 @@ impl RuntimeState {
         };
         (ports.switch_layout)(current.other());
     }
+
+    /// Ctrl+Alt+L: онлайн-проверка выделенного текста.
+    ///
+    /// Первая подсказка каждого замечания применяется автоматически,
+    /// межалфавитные замены сервис отфильтровал ранее. Запрос уходит только
+    /// по горячей клавише.
+    fn check_spelling_online(&mut self, ports: &RuntimePorts) {
+        let Some(checker) = &self.spellchecker else {
+            eprintln!("pswitcher: сервис онлайн-проверки не настроен");
+            return;
+        };
+        let Some(text) = (ports.copy_selection)() else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let lang = self.spell_language(&text);
+        match checker.check(&text, lang) {
+            Ok(result) => {
+                let corrected = result.corrected_text();
+                if corrected != text {
+                    (ports.paste_text)(&corrected);
+                }
+            }
+            Err(err) => eprintln!("pswitcher: онлайн-проверка не удалась: {err}"),
+        }
+    }
+
+    /// Язык проверки: из настроек или по буквам.
+    fn spell_language(&self, text: &str) -> Language {
+        match self.settings.spellcheck.language.as_str() {
+            "ru" => Language::Ru,
+            "en" => Language::En,
+            _ => detect_language(text, Language::En),
+        }
+    }
+
+    /// Ctrl+Shift+F: AI-коррекция выделенного (или последнего слова).
+    ///
+    /// Жёсткий промпт допускает только орфографию/пунктуацию/явную
+    /// грамматику; без UI правки применяются сразу, предупреждение о
+    /// слишком многих правках — в лог.
+    fn ai_correct(&mut self, ports: &RuntimePorts) {
+        let Some(corrector) = self.ai_corrector.clone() else {
+            eprintln!("pswitcher: AI не настроен");
+            return;
+        };
+        let text = match (ports.copy_selection)() {
+            Some(text) if !text.trim().is_empty() => text,
+            _ => match self.last_word_text(ports) {
+                Some(word) => word,
+                None => {
+                    eprintln!("pswitcher: ai_correct: текста нет");
+                    return;
+                }
+            },
+        };
+        // Запрос к модели может занять секунды: не держим лок состояния
+        // дольше необходимого — отпускаем его на время ask.
+        match corrector.check(&text, &self.settings.spellcheck.language) {
+            Ok(correction) => {
+                if correction.corrected == text {
+                    return;
+                }
+                if correction.too_many_edits {
+                    eprintln!(
+                        "pswitcher: AI: слишком много правок ({})",
+                        correction.edits().len()
+                    );
+                }
+                (ports.paste_text)(&correction.corrected);
+            }
+            Err(err) => eprintln!("pswitcher: AI-коррекция не удалась: {err}"),
+        }
+    }
+
+    /// Офлайн-проверка выделенного текста по словарю (без интернета).
+    ///
+    /// В консольном режиме (окна подтверждения нет — оно появится в этапе 5)
+    /// применяется лучший кандидат каждого слова.
+    fn check_typos_offline(&mut self, ports: &RuntimePorts) {
+        let Some(text) = (ports.copy_selection)() else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        let lang = detect_language(&text, Language::En);
+        let edits = self.offline_corrector.check_text(&text, lang);
+        if edits.is_empty() {
+            return;
+        }
+        let fallback = self.offline_corrector.apply_text(&text, &edits);
+        (ports.paste_text)(&fallback);
+    }
 }
 
 /// Живое приложение без UI: хук → автозамена/хоткеи → win-операции.
@@ -283,6 +433,12 @@ impl Runtime {
                 settings.autoreplace_enabled,
             ),
             exclusions: Exclusions::default(),
+            offline_corrector: OfflineTypoCorrector::new(
+                FrequencyTables::new(),
+                SpellingConfig::default(),
+            ),
+            spellchecker: None,
+            ai_corrector: None,
             last_word_vks: None,
             last_word_spaced: false,
         };

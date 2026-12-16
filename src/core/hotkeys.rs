@@ -155,8 +155,9 @@ pub fn key_names() -> &'static HashMap<String, u16> {
         for i in 1..=24u16 {
             m.insert(format!("f{i}"), 0x6F + i);
         }
+        // буквы: VK заглавных 0x41–0x5A (спек регистронезависим — «a» = VK 'A')
         for c in 'a'..='z' {
-            m.insert(c.to_string(), c as u16);
+            m.insert(c.to_string(), c.to_ascii_uppercase() as u16);
         }
         for d in '0'..='9' {
             m.insert(d.to_string(), d as u16);
