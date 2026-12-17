@@ -180,7 +180,7 @@ pub struct POINTL {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct RECT {
     pub left: LONG,
     pub top: LONG,
@@ -280,8 +280,11 @@ pub const BS_GROUPBOX: DWORD = 0x0007;
 pub const BS_RADIOBUTTON: DWORD = 0x0004;
 pub const WS_TABSTOP: DWORD = 0x0001_0000;
 pub const WS_BORDER: DWORD = 0x0080_0000;
+pub const WS_VSCROLL: DWORD = 0x0020_0000;
 pub const ES_AUTOHSCROLL: DWORD = 0x0080;
+pub const ES_AUTOVSCROLL: DWORD = 0x0040;
 pub const ES_MULTILINE: DWORD = 0x0004;
+pub const ES_WANTRETURN: DWORD = 0x1000;
 pub const ES_READONLY: DWORD = 0x0800;
 pub const ES_PASSWORD: DWORD = 0x0020;
 pub const SS_LEFT: DWORD = 0x0000;
@@ -297,6 +300,46 @@ pub const WM_GETTEXTLENGTH: UINT = 0x000E;
 
 pub const COLOR_WINDOW: i32 = 5;
 pub const COLOR_BTNFACE: i32 = 15;
+
+// --- скролл и шрифт диалогов (окно настроек: контент выше окна) ---
+/// Стандартный GUI-шрифт (GetStockObject): MS Shell Dlg/Segoe — полная кириллица.
+pub const DEFAULT_GUI_FONT: i32 = 17;
+pub const WM_SETFONT: UINT = 0x0030;
+pub const WM_VSCROLL: UINT = 0x0115;
+pub const GWL_STYLE: i32 = -16;
+pub const SPI_GETWORKAREA: UINT = 0x0030;
+/// Код вертикальной полосы прокрутки (SetScrollInfo/GetScrollInfo).
+pub const SB_VERT: i32 = 1;
+pub const SB_LINEUP: usize = 0;
+pub const SB_LINEDOWN: usize = 1;
+pub const SB_PAGEUP: usize = 2;
+pub const SB_PAGEDOWN: usize = 3;
+pub const SB_THUMBPOSITION: usize = 4;
+pub const SB_THUMBTRACK: usize = 5;
+pub const SB_ENDSCROLL: usize = 8;
+pub const SIF_RANGE: UINT = 0x0001;
+pub const SIF_PAGE: UINT = 0x0002;
+pub const SIF_POS: UINT = 0x0004;
+pub const SIF_DISABLENOSCROLL: UINT = 0x0008;
+pub const SW_SCROLLCHILDREN: UINT = 0x0001;
+pub const SW_INVALIDATE: UINT = 0x0002;
+pub const SWP_NOSIZE: UINT = 0x0001;
+pub const SWP_NOMOVE: UINT = 0x0002;
+pub const SWP_NOZORDER: UINT = 0x0004;
+pub const SWP_FRAMECHANGED: UINT = 0x0020;
+
+/// Параметры полосы прокрутки (`SetScrollInfo`/`GetScrollInfo`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SCROLLINFO {
+    pub cbSize: UINT,
+    pub fMask: UINT,
+    pub nMin: i32,
+    pub nMax: i32,
+    pub nPage: UINT,
+    pub nPos: i32,
+    pub nTrackPos: i32,
+}
 
 pub const NIF_MESSAGE: DWORD = 0x0001;
 pub const NIF_ICON: DWORD = 0x0002;
@@ -495,6 +538,37 @@ unsafe extern "system" {
         hWnd: HWND,
         lptpm: *const c_void,
     ) -> UINT;
+    pub fn GetStockObject(iObject: i32) -> HANDLE;
+    pub fn SystemParametersInfoW(
+        uiAction: UINT,
+        uiParam: UINT,
+        pvParam: *mut c_void,
+        fWinIni: UINT,
+    ) -> BOOL;
+    pub fn AdjustWindowRect(lpRect: *mut RECT, dwStyle: DWORD, bMenu: BOOL) -> BOOL;
+    pub fn SetWindowPos(
+        hWnd: HWND,
+        hWndInsertAfter: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: UINT,
+    ) -> BOOL;
+    pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+    pub fn SetScrollInfo(hWnd: HWND, nBar: i32, lpsi: *const SCROLLINFO, fRedraw: BOOL) -> i32;
+    pub fn GetScrollInfo(hWnd: HWND, nBar: i32, lpsi: *mut SCROLLINFO) -> BOOL;
+    pub fn ScrollWindowEx(
+        hWnd: HWND,
+        dx: i32,
+        dy: i32,
+        prcScroll: *const RECT,
+        prcClip: *const RECT,
+        hrgnUpdate: HANDLE,
+        prcUpdate: *mut RECT,
+        flags: UINT,
+    ) -> BOOL;
 }
 
 #[link(name = "shell32")]

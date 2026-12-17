@@ -72,6 +72,8 @@ pub fn edit_settings_detached(
 ) -> bool {
     static OPEN: AtomicBool = AtomicBool::new(false);
     if !take_slot(&OPEN) {
+        crate::core::logging::global()
+            .info("окно настроек уже открыто — повторный запрос игнорируется");
         return false; // окно уже открыто
     }
     let settings = settings.clone();
@@ -79,7 +81,12 @@ pub fn edit_settings_detached(
         .name("pswitch-settings".into())
         .spawn(move || {
             let _slot = SlotGuard(&OPEN);
+            crate::core::logging::global().info("открываю окно настроек (отдельный поток)");
             let out = DialogRunner::new(SettingsDialog::new(&settings)).run();
+            crate::core::logging::global().info(&format!(
+                "окно настроек закрыто: применено={}",
+                out.is_some()
+            ));
             if let Some(new) = out {
                 on_saved(new);
             }
@@ -255,6 +262,62 @@ impl<T: DialogImpl> DialogRunner<T> {
                 STATE.with(|s| *s.borrow_mut() = None);
                 return self.state.result();
             }
+            // Подгонка окна под фактический контент (build() отмерил высоту):
+            // клиентская область -> размер окна с рамкой (AdjustWindowRect),
+            // потолок — рабочая область экрана; не влезло — вертикальный
+            // скролл (кнопки/разделы больше не остаются за границей окна).
+            if let Some((cw, ch)) = self.state.desired_client_size() {
+                let mut area = RECT::default();
+                let has_area = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    &mut area as *mut RECT as *mut c_void,
+                    0,
+                );
+                let (max_w, max_h) = if has_area != 0 {
+                    ((area.right - area.left).max(320), (area.bottom - area.top).max(240))
+                } else {
+                    (sw, sh)
+                };
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: cw,
+                    bottom: ch.min(max_h),
+                };
+                AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
+                let scrolled = ch > max_h;
+                // при вертикальной полосе клиент ужимается по ширине на её
+                // толщину (SM_CXVSCROLL=2) — расширяем окно, чтобы поля
+                // шириной 530 не обрезались справа
+                let mut ww = (rect.right - rect.left).min(max_w);
+                if scrolled {
+                    ww += GetSystemMetrics(2); // SM_CXVSCROLL
+                }
+                let wh = rect.bottom - rect.top;
+                let x = (sw - ww) / 2;
+                let y = (sh - wh) / 2;
+                MoveWindow(hwnd, x.max(0), y.max(0), ww, wh, 0);
+                if scrolled {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_VSCROLL as isize);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+                let client_h = ch.min(max_h);
+                self.state.init_scroll(hwnd, client_h);
+                crate::core::logging::global().info(&format!(
+                    "окно {:?}: контент {cw}x{ch}, окно {ww}x{wh}, скролл: {scrolled}",
+                    T::CLASS
+                ));
+            }
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd); // немедленная отрисовка, без ожидания WM_PAINT
             // окно открыто из потока трея/фоновой проверки: без явного
@@ -263,7 +326,7 @@ impl<T: DialogImpl> DialogRunner<T> {
             // процесса в foreground — перевод фокуса разрешён
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
-            crate::core::logging::global().debug(&format!("окно {:?} открыто", T::CLASS));
+            crate::core::logging::global().info(&format!("окно {:?} открыто", T::CLASS));
             let mut msg = MSG::default();
             loop {
                 let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
@@ -315,10 +378,25 @@ trait DialogImpl: Sized {
     const CLASS: &'static str;
     /// Заголовок и размер (w, h).
     fn title_size(&self) -> (String, i32, i32);
+
     /// Создать контролы (вызывается в WM_NCCREATE..WM_CREATE).
     fn build(&mut self, hwnd: HWND);
     /// Процедура окна: команды контролов.
     fn on_command(&mut self, hwnd: HWND, cmd: i32);
+    /// Желаемый размер клиентской области после `build` (None — не менять).
+    ///
+    /// Окно настроек отмеряет контент при создании контролов: высота окна
+    /// подгоняется под фактический контент (с потолком — рабочая область
+    /// экрана), иначе нижние разделы и кнопки остаются за границей окна.
+    fn desired_client_size(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// Настроить вертикальный скролл под фактическую клиентскую область.
+    fn init_scroll(&mut self, _hwnd: HWND, _client_h: i32) {}
+    /// Вертикальный скролл контента (WM_VSCROLL, wparam — код/позиция).
+    fn on_vscroll(&mut self, _hwnd: HWND, _wparam: WPARAM) {}
+    /// Пересчитать скролл под новый размер окна (WM_SIZE).
+    fn on_size(&mut self, _hwnd: HWND) {}
     /// Результат после закрытия.
     type Output;
     fn result(self) -> Self::Output;
@@ -344,6 +422,14 @@ trait DialogImpl: Sized {
                 guarded(hwnd, "команда диалога", |d: &mut Self| {
                     d.on_command(hwnd, cmd)
                 });
+                0
+            }
+            WM_VSCROLL => {
+                guarded(hwnd, "скролл диалога", |d: &mut Self| d.on_vscroll(hwnd, wparam));
+                0
+            }
+            WM_SIZE => {
+                guarded(hwnd, "изменение размера диалога", |d: &mut Self| d.on_size(hwnd));
                 0
             }
             WM_CLOSE => {
@@ -710,6 +796,12 @@ struct SettingsDialog {
     /// Сработало ли «Сохранить».
     saved: bool,
     hwnd: HWND,
+    /// Отмеренная высота контента (конец build); окно подгоняется под неё.
+    content_h: i32,
+    /// Текущий сдвиг контента при скролле (вверх, px).
+    scroll_top: i32,
+    /// Диапазон скролла: контент - клиентская область (0 — скролл не нужен).
+    scroll_max: i32,
     // контролы по разделам
     autoreplace_check: HWND,
     min_len_edit: HWND,
@@ -747,6 +839,9 @@ impl SettingsDialog {
             initial: settings.clone(),
             saved: false,
             hwnd: std::ptr::null_mut(),
+            content_h: 0,
+            scroll_top: 0,
+            scroll_max: 0,
             autoreplace_check: std::ptr::null_mut(),
             min_len_edit: std::ptr::null_mut(),
             hotkey_edits: Vec::new(),
@@ -888,6 +983,42 @@ impl SettingsDialog {
     }
 }
 
+
+impl SettingsDialog {
+    /// Видимая высота (шаг SB_PAGE): клиентская область окна.
+    fn page(&self) -> i32 {
+        let mut rc = RECT::default();
+        if self.hwnd.is_null() {
+            return 400;
+        }
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc) != 0 {
+                return (rc.bottom - rc.top).max(40);
+            }
+        }
+        400
+    }
+
+    /// Обновить ползунок вертикальной прокрутки по scroll_max/scroll_top.
+    fn apply_scroll_info(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let si = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as UINT,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+            nMin: 0,
+            nMax: self.scroll_max,
+            nPage: self.page() as UINT,
+            nPos: self.scroll_top,
+            nTrackPos: 0,
+        };
+        unsafe {
+            SetScrollInfo(self.hwnd, SB_VERT, &si, 1);
+        }
+    }
+}
+
 impl DialogImpl for SettingsDialog {
     const CLASS: &'static str = "PswSettingsDlg";
     type Output = Option<Settings>;
@@ -896,12 +1027,90 @@ impl DialogImpl for SettingsDialog {
         ("Настройки P_Switcher".into(), 560, 640)
     }
 
+    /// Клиентская область под фактический контент: 550 = 10 + 530 + 10.
+    fn desired_client_size(&self) -> Option<(i32, i32)> {
+        Some((550, self.content_h.max(200)))
+    }
+
+    /// Диапазон скролла: контент минус клиентская область.
+    fn init_scroll(&mut self, _hwnd: HWND, client_h: i32) {
+        self.scroll_max = (self.content_h - client_h).max(0);
+        self.apply_scroll_info();
+    }
+
+    /// Пересчитать диапазон после изменения размера окна пользователем.
+    fn on_size(&mut self, hwnd: HWND) {
+        if self.scroll_max == 0 && self.content_h == 0 {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rc) != 0 {
+                self.scroll_max = (self.content_h - (rc.bottom - rc.top)).max(0);
+                if self.scroll_top > self.scroll_max {
+                    self.scroll_top = self.scroll_max;
+                }
+                self.apply_scroll_info();
+            }
+        }
+    }
+
+    /// WM_VSCROLL: сдвинуть контент и ползунок (ScrollWindowEx двигает
+    /// дочерние окна; их HWND и координаты остаются консистентными).
+    fn on_vscroll(&mut self, hwnd: HWND, wparam: WPARAM) {
+        let code = wparam & 0xFFFF;
+        let mut new_top = self.scroll_top;
+        match code {
+            SB_LINEUP => new_top -= 24,
+            SB_LINEDOWN => new_top += 24,
+            SB_PAGEUP => new_top -= self.page(),
+            SB_PAGEDOWN => new_top += self.page(),
+            SB_THUMBPOSITION | SB_THUMBTRACK => {
+                new_top = ((wparam >> 16) & 0xFFFF) as i32;
+            }
+            _ => return, // SB_ENDSCROLL и пр. — ничего не двигаем
+        }
+        new_top = new_top.clamp(0, self.scroll_max);
+        let delta = new_top - self.scroll_top;
+        if delta == 0 {
+            return;
+        }
+        unsafe {
+            ScrollWindowEx(
+                hwnd,
+                0,
+                -delta,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                SW_SCROLLCHILDREN | SW_INVALIDATE,
+            );
+        }
+        self.scroll_top = new_top;
+        self.apply_scroll_info();
+    }
+    /// Создать контролы (вызывается в WM_CREATE).
     fn build(&mut self, hwnd: HWND) {
         use crate::core::settings::Settings as S;
         let s: &S = &self.initial;
         self.hwnd = hwnd;
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null_mut());
+            // стандартный GUI-шрифт: без WM_SETFONT контролы рисуются
+            // системным растровым шрифтом (кириллица — нестабильно/мусор)
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            // ошибка создания контрола: в журнал (класс, y, GetLastError) —
+            // «пустое окно настроек» без этого не диагностируется
+            macro_rules! log_failed {
+                ($what:expr, $y:expr) => {{
+                    let err = GetLastError();
+                    crate::core::logging::global().warn(&format!(
+                        "контрол {} (y={}) не создан: GetLastError={err}",
+                        $what, $y
+                    ));
+                }};
+            }
             let mut y = 10;
             let mut label = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
                 let wide = wide_text(text);
@@ -919,6 +1128,10 @@ impl DialogImpl for SettingsDialog {
                     hinstance,
                     std::ptr::null_mut(),
                 );
+                if h.is_null() {
+                    log_failed!("Static", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
                 *y += 22;
                 h
             };
@@ -929,7 +1142,7 @@ impl DialogImpl for SettingsDialog {
                     0,
                     edit_control(),
                     wide.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                     10,
                     *y,
                     530,
@@ -939,10 +1152,48 @@ impl DialogImpl for SettingsDialog {
                     hinstance,
                     std::ptr::null_mut(),
                 );
+                if h.is_null() {
+                    log_failed!("Edit", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
                 *y += 26;
                 h
             };
             let edit = &mut edit;
+            // многострочный список (исключения/шаблоны/fallback-модели):
+            // однострочный Edit не отображает переносы — строки списка
+            // слипались, а сохранение теряло всё, кроме первой
+            let mut multiline = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
+                let wide = wide_text(text);
+                let h = CreateWindowExW(
+                    0,
+                    edit_control(),
+                    wide.as_ptr(),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_BORDER
+                        | WS_TABSTOP
+                        | WS_VSCROLL
+                        | ES_MULTILINE
+                        | ES_AUTOVSCROLL
+                        | ES_WANTRETURN,
+                    10,
+                    *y,
+                    530,
+                    56,
+                    hwnd,
+                    0 as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                if h.is_null() {
+                    log_failed!("Edit (multiline)", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
+                *y += 60;
+                h
+            };
+            let multiline = &mut multiline;
             let mut check = |text: &str, hwnd: HWND, y: &mut i32, checked: bool| -> HWND {
                 let wide = wide_text(text);
                 let h = CreateWindowExW(
@@ -959,6 +1210,10 @@ impl DialogImpl for SettingsDialog {
                     hinstance,
                     std::ptr::null_mut(),
                 );
+                if h.is_null() {
+                    log_failed!("Button (checkbox)", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
                 SendMessageW(
                     h,
                     BM_SETCHECK,
@@ -1068,7 +1323,7 @@ impl DialogImpl for SettingsDialog {
                 .as_ref()
                 .map(|p| p.fallback_models.join("\r\n"))
                 .unwrap_or_default();
-            self.ai_fallback_edit = edit(&fallback, hwnd, &mut y);
+            self.ai_fallback_edit = multiline(&fallback, hwnd, &mut y);
             label("AI: таймаут, сек:", hwnd, &mut y);
             self.ai_timeout_edit = edit(
                 &active.map(|p| p.timeout_s.to_string()).unwrap_or_default(),
@@ -1082,9 +1337,9 @@ impl DialogImpl for SettingsDialog {
                 hwnd,
                 &mut y,
             );
-            self.excluded_apps_edit = edit(&s.excluded_apps.join("\r\n"), hwnd, &mut y);
+            self.excluded_apps_edit = multiline(&s.excluded_apps.join("\r\n"), hwnd, &mut y);
             label("Слова-исключения (по строке):", hwnd, &mut y);
-            self.excluded_words_edit = edit(&s.excluded_words.join("\r\n"), hwnd, &mut y);
+            self.excluded_words_edit = multiline(&s.excluded_words.join("\r\n"), hwnd, &mut y);
 
             // --- словари ---
             label(
@@ -1109,7 +1364,7 @@ impl DialogImpl for SettingsDialog {
                 })
                 .collect::<Vec<_>>()
                 .join("\r\n");
-            self.templates_edit = edit(&templates, hwnd, &mut y);
+            self.templates_edit = multiline(&templates, hwnd, &mut y);
 
             // --- буфер обмена ---
             label("История буфера обмена: макс. записей:", hwnd, &mut y);
@@ -1117,7 +1372,7 @@ impl DialogImpl for SettingsDialog {
 
             // --- кнопки ---
             let save = wide_text("Сохранить");
-            CreateWindowExW(
+            let save_h = CreateWindowExW(
                 0,
                 button_control(),
                 save.as_ptr(),
@@ -1131,8 +1386,12 @@ impl DialogImpl for SettingsDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
+            if save_h.is_null() {
+                log_failed!("Button (Сохранить)", y);
+            }
+            SendMessageW(save_h, WM_SETFONT, font as WPARAM, 1);
             let cancel = wide_text("Отмена");
-            CreateWindowExW(
+            let cancel_h = CreateWindowExW(
                 0,
                 button_control(),
                 cancel.as_ptr(),
@@ -1146,6 +1405,12 @@ impl DialogImpl for SettingsDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
+            if cancel_h.is_null() {
+                log_failed!("Button (Отмена)", y);
+            }
+            SendMessageW(cancel_h, WM_SETFONT, font as WPARAM, 1);
+            // отмеренная высота: кнопки заканчиваются на y+38, плюс запас
+            self.content_h = y + 50;
         }
     }
 
