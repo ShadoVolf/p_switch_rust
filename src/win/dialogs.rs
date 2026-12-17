@@ -81,14 +81,45 @@ pub fn edit_settings_detached(
         .name("pswitch-settings".into())
         .spawn(move || {
             let _slot = SlotGuard(&OPEN);
-            crate::core::logging::global().info("открываю окно настроек (отдельный поток)");
-            let out = DialogRunner::new(SettingsDialog::new(&settings)).run();
-            crate::core::logging::global().info(&format!(
-                "окно настроек закрыто: применено={}",
-                out.is_some()
-            ));
-            if let Some(new) = out {
-                on_saved(new);
+            // паника в этом потоке ВНЕ wnd_proc (например, в подгонке размера
+            // окна после CreateWindowExW) раньше молча убивала поток: окно
+            // разрушалось («мигнуло и исчезло»), в журнале — ни строки.
+            // Перехват: сообщение об ошибке в журнал + на экран
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                crate::core::logging::global().info("открываю окно настроек (отдельный поток)");
+                let out = DialogRunner::new(SettingsDialog::new(&settings)).run();
+                crate::core::logging::global().info(&format!(
+                    "окно настроек закрыто: применено={}",
+                    out.is_some()
+                ));
+                out
+            }));
+            match result {
+                Ok(Some(new)) => on_saved(new),
+                Ok(None) => {}
+                Err(err) => {
+                    let text = panic_text(&err);
+                    crate::core::logging::global().error(&format!(
+                        "поток окна настроек погиб (паника вне wnd_proc): {text}"
+                    ));
+                    // видимая диагностика: без неё пользователь видит только
+                    // «мигнуло и исчезло»
+                    const MB_ICONERROR: DWORD = 0x0000_0010;
+                    let box_text = wide_text(&format!(
+                        "Окно настроек аварийно закрылось.\n\
+                         Причина: {text}\n\
+                         Журнал: %APPDATA%\\P_Switcher\\pswitch.log"
+                    ));
+                    let caption = wide_text("P_Switcher");
+                    unsafe {
+                        MessageBoxW(
+                            std::ptr::null_mut(),
+                            box_text.as_ptr(),
+                            caption.as_ptr(),
+                            MB_ICONERROR,
+                        );
+                    }
+                }
             }
         });
     match spawned {
@@ -128,11 +159,21 @@ pub fn clipboard_window_detached(runtime: std::sync::Arc<crate::runtime::Runtime
         .name("pswitch-clipboard".into())
         .spawn(move || {
             let _slot = SlotGuard(&OPEN);
-            let runtime: &crate::runtime::Runtime = runtime.as_ref();
-            unsafe { set_clipboard_runtime(runtime as *const _) };
-            // порядок разрушения (обратный объявлению): мост -> слот -> Arc
-            let _bridge = ClipBridgeGuard;
-            DialogRunner::new(ClipboardDialog::new(runtime)).run();
+            // та же защита, что и у окна настроек: паника вне wnd_proc не
+            // должна молча убивать поток (окно «мигало и исчезало»)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let runtime: &crate::runtime::Runtime = runtime.as_ref();
+                unsafe { set_clipboard_runtime(runtime as *const _) };
+                // порядок разрушения (обратный объявлению): мост -> слот -> Arc
+                let _bridge = ClipBridgeGuard;
+                DialogRunner::new(ClipboardDialog::new(runtime)).run();
+            }));
+            if let Err(err) = result {
+                crate::core::logging::global().error(&format!(
+                    "поток окна буфера погиб (паника вне wnd_proc): {}",
+                    panic_text(&err)
+                ));
+            }
         });
     match spawned {
         Ok(_) => true,
@@ -340,17 +381,41 @@ impl<T: DialogImpl> DialogRunner<T> {
                         let err = GetLastError();
                         crate::core::logging::global()
                             .warn(&format!("GetMessage окна {:?}: ошибка {err}", T::CLASS));
+                    } else {
+                        // WM_QUIT в очереди потока диалога — не должно
+                        // случаться (его публикует только трей/хук себе);
+                        // фиксируем, чтобы увидеть, если начнётся
+                        crate::core::logging::global().info(&format!(
+                            "окно {:?}: WM_QUIT в очереди потока диалога",
+                            T::CLASS
+                        ));
                     }
-                    break; // WM_QUIT/ошибка: относится только к потоку диалога
+                    break;
                 }
-                let dialog_closed = STATE.with(|s| s.borrow().as_ref().is_none());
+                // try_borrow вместо borrow: при вложенном dispatch (SendMessage
+                // из обработчика) borrow_mut ещё активен, и borrow() паниковал
+                // бы — паника в цикле молча убивала бы поток (окно «мигало»)
+                let dialog_closed = STATE.with(|s| {
+                    s.try_borrow()
+                        .map(|b| b.as_ref().is_none())
+                        .unwrap_or(false)
+                });
                 TranslateMessage(&msg);
                 // доставляем сообщение ДАЖЕ если диалог уже закрыт: раньше
                 // уже извлечённое сообщение терялось (например, WM_TIMER)
                 DispatchMessageW(&msg);
-                if dialog_closed || IsWindow(hwnd) == 0 {
+                if IsWindow(hwnd) == 0 {
+                    crate::core::logging::global()
+                        .info(&format!("окно {:?}: разрушено, цикл завершён", T::CLASS));
                     break; // окно разрушено — WM_QUIT от диалога не публикуем:
                     // попавший в очередь WM_QUIT остановил бы и трей
+                }
+                if dialog_closed {
+                    crate::core::logging::global().info(&format!(
+                        "окно {:?}: состояние снято до dispatch, цикл завершён",
+                        T::CLASS
+                    ));
+                    break;
                 }
             }
             // гарантированная уборка на любом пути выхода (в т.ч. WM_QUIT):
@@ -416,7 +481,25 @@ trait DialogImpl: Sized {
                 // abort: перехватываем, пишем в журнал и закрываем окно
                 let ok = guarded(hwnd, "создание контролов", |d: &mut Self| d.build(hwnd));
                 if !ok {
-                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                    // окно иначе «мигает и исчезает» без объяснений: показать
+                    // причину пользователю (в release stderr — NUL), затем
+                    // закрыть; окно-владелец не назначаем — WM_CREATE ещё
+                    // внутри CreateWindowExW
+                    const MB_ICONERROR: DWORD = 0x0000_0010;
+                    let text = wide_text(
+                        "Не удалось создать окно (сбой при построении интерфейса).\n\
+                         Подробности: журнал %APPDATA%\\P_Switcher\\pswitch.log",
+                    );
+                    let caption = wide_text("P_Switcher");
+                    unsafe {
+                        MessageBoxW(
+                            std::ptr::null_mut(),
+                            text.as_ptr(),
+                            caption.as_ptr(),
+                            MB_ICONERROR,
+                        );
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
                 }
                 0
             }
@@ -445,7 +528,11 @@ trait DialogImpl: Sized {
                 // крестик/Alt+F4: снять состояние и разрушить окно. Важно:
                 // DestroyWindow — строго ПОСЛЕ завершения STATE.with, чтобы
                 // WM_DESTROY не получил вложенный borrow_mut (внутри wnd_proc
-                // unwind невозможен — паника уводила бы процесс в abort)
+                // unwind невозможен — паника уводила бы процесс в abort).
+                // В журнал: отличить «Сохранить/Отмена» (предыдущая строка
+                // журнала — команда 101/102) от паники guarded («паника в
+                // диалоге: …») и от закрытия извне (предыдущих строк нет)
+                crate::core::logging::global().info(&format!("окно {:?}: WM_CLOSE", Self::CLASS));
                 STATE.with(|s| *s.borrow_mut() = None);
                 unsafe { DestroyWindow(hwnd) };
                 0
@@ -489,6 +576,18 @@ fn guarded<T>(hwnd: HWND, what: &str, f: impl FnOnce(&mut T)) -> bool {
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
             false
         }
+    }
+}
+
+/// Текст паники для журнала (payload — &str, String или что-то ещё);
+/// сообщений пользователя здесь не бывает, только разработческие строки.
+fn panic_text(err: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "неизвестный payload".into()
     }
 }
 

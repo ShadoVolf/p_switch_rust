@@ -538,7 +538,6 @@ unsafe extern "system" {
         hWnd: HWND,
         lptpm: *const c_void,
     ) -> UINT;
-    pub fn GetStockObject(iObject: i32) -> HANDLE;
     pub fn SystemParametersInfoW(
         uiAction: UINT,
         uiParam: UINT,
@@ -589,6 +588,7 @@ unsafe extern "system" {
     pub fn DeleteDC(hdc: HANDLE) -> BOOL;
     pub fn DeleteObject(hObject: HANDLE) -> BOOL;
     pub fn SelectObject(hdc: HANDLE, hgdiobj: HANDLE) -> HANDLE;
+    pub fn GetStockObject(iObject: i32) -> HANDLE;
     pub fn GetDC(hWnd: HWND) -> HANDLE;
     pub fn ReleaseDC(hWnd: HWND, hdc: HANDLE) -> i32;
     pub fn SetPixel(hdc: HANDLE, x: i32, y: i32, color: DWORD) -> DWORD;
