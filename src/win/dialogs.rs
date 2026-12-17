@@ -275,7 +275,10 @@ impl<T: DialogImpl> DialogRunner<T> {
                     0,
                 );
                 let (max_w, max_h) = if has_area != 0 {
-                    ((area.right - area.left).max(320), (area.bottom - area.top).max(240))
+                    (
+                        (area.right - area.left).max(320),
+                        (area.bottom - area.top).max(240),
+                    )
                 } else {
                     (sw, sh)
                 };
@@ -425,11 +428,17 @@ trait DialogImpl: Sized {
                 0
             }
             WM_VSCROLL => {
-                guarded(hwnd, "скролл диалога", |d: &mut Self| d.on_vscroll(hwnd, wparam));
+                guarded(hwnd, "скролл диалога", |d: &mut Self| {
+                    d.on_vscroll(hwnd, wparam)
+                });
                 0
             }
             WM_SIZE => {
-                guarded(hwnd, "изменение размера диалога", |d: &mut Self| d.on_size(hwnd));
+                guarded(
+                    hwnd,
+                    "изменение размера диалога",
+                    |d: &mut Self| d.on_size(hwnd),
+                );
                 0
             }
             WM_CLOSE => {
@@ -982,7 +991,6 @@ impl SettingsDialog {
         s
     }
 }
-
 
 impl SettingsDialog {
     /// Видимая высота (шаг SB_PAGE): клиентская область окна.
