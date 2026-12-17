@@ -124,6 +124,21 @@ pub struct ICONINFO {
     pub hbmColor: HANDLE,
 }
 
+/// Контекст фокуса GUI-потока (`GetGUIThreadInfo`, win/focus.rs).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GUITHREADINFO {
+    pub cbSize: DWORD,
+    pub flags: DWORD,
+    pub hwndActive: HWND,
+    pub hwndFocus: HWND,
+    pub hwndCapture: HWND,
+    pub hwndMenuOwner: HWND,
+    pub hwndMoveSize: HWND,
+    pub hwndCaret: HWND,
+    pub rcCaret: RECT,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NOTIFYICONDATAW {
@@ -165,7 +180,7 @@ pub struct POINTL {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct RECT {
     pub left: LONG,
     pub top: LONG,
@@ -265,8 +280,11 @@ pub const BS_GROUPBOX: DWORD = 0x0007;
 pub const BS_RADIOBUTTON: DWORD = 0x0004;
 pub const WS_TABSTOP: DWORD = 0x0001_0000;
 pub const WS_BORDER: DWORD = 0x0080_0000;
+pub const WS_VSCROLL: DWORD = 0x0020_0000;
 pub const ES_AUTOHSCROLL: DWORD = 0x0080;
+pub const ES_AUTOVSCROLL: DWORD = 0x0040;
 pub const ES_MULTILINE: DWORD = 0x0004;
+pub const ES_WANTRETURN: DWORD = 0x1000;
 pub const ES_READONLY: DWORD = 0x0800;
 pub const ES_PASSWORD: DWORD = 0x0020;
 pub const SS_LEFT: DWORD = 0x0000;
@@ -282,6 +300,46 @@ pub const WM_GETTEXTLENGTH: UINT = 0x000E;
 
 pub const COLOR_WINDOW: i32 = 5;
 pub const COLOR_BTNFACE: i32 = 15;
+
+// --- скролл и шрифт диалогов (окно настроек: контент выше окна) ---
+/// Стандартный GUI-шрифт (GetStockObject): MS Shell Dlg/Segoe — полная кириллица.
+pub const DEFAULT_GUI_FONT: i32 = 17;
+pub const WM_SETFONT: UINT = 0x0030;
+pub const WM_VSCROLL: UINT = 0x0115;
+pub const GWL_STYLE: i32 = -16;
+pub const SPI_GETWORKAREA: UINT = 0x0030;
+/// Код вертикальной полосы прокрутки (SetScrollInfo/GetScrollInfo).
+pub const SB_VERT: i32 = 1;
+pub const SB_LINEUP: usize = 0;
+pub const SB_LINEDOWN: usize = 1;
+pub const SB_PAGEUP: usize = 2;
+pub const SB_PAGEDOWN: usize = 3;
+pub const SB_THUMBPOSITION: usize = 4;
+pub const SB_THUMBTRACK: usize = 5;
+pub const SB_ENDSCROLL: usize = 8;
+pub const SIF_RANGE: UINT = 0x0001;
+pub const SIF_PAGE: UINT = 0x0002;
+pub const SIF_POS: UINT = 0x0004;
+pub const SIF_DISABLENOSCROLL: UINT = 0x0008;
+pub const SW_SCROLLCHILDREN: UINT = 0x0001;
+pub const SW_INVALIDATE: UINT = 0x0002;
+pub const SWP_NOSIZE: UINT = 0x0001;
+pub const SWP_NOMOVE: UINT = 0x0002;
+pub const SWP_NOZORDER: UINT = 0x0004;
+pub const SWP_FRAMECHANGED: UINT = 0x0020;
+
+/// Параметры полосы прокрутки (`SetScrollInfo`/`GetScrollInfo`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SCROLLINFO {
+    pub cbSize: UINT,
+    pub fMask: UINT,
+    pub nMin: i32,
+    pub nMax: i32,
+    pub nPage: UINT,
+    pub nPos: i32,
+    pub nTrackPos: i32,
+}
 
 pub const NIF_MESSAGE: DWORD = 0x0001;
 pub const NIF_ICON: DWORD = 0x0002;
@@ -328,6 +386,21 @@ pub const CF_DIB: UINT = 8;
 pub const GMEM_MOVEABLE: UINT = 0x0002;
 
 pub const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+
+// --- консоль (win/console.rs): GUI-подсистема + CLI с выводом ---
+/// Идентификатор «прицепиться к консоли родительского процесса».
+pub const ATTACH_PARENT_PROCESS: DWORD = 0xFFFF_FFFF;
+/// Номера стандартных хэндлов ((DWORD)−10/−11/−12).
+pub const STD_INPUT_HANDLE: DWORD = 0xFFFF_FFF6;
+pub const STD_OUTPUT_HANDLE: DWORD = 0xFFFF_FFF5;
+pub const STD_ERROR_HANDLE: DWORD = 0xFFFF_FFF4;
+pub const GENERIC_READ: DWORD = 0x8000_0000;
+pub const GENERIC_WRITE: DWORD = 0x4000_0000;
+pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
+pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
+pub const OPEN_EXISTING: DWORD = 3;
+/// Неверный хэндл ((HANDLE)−1) — вместе с NULL означает «хэндла нет».
+pub const INVALID_HANDLE_VALUE: HANDLE = usize::MAX as HANDLE;
 
 pub const LANG_EN_US: u32 = 0x0409;
 pub const LANG_RU_RU: u32 = 0x0419;
@@ -390,6 +463,7 @@ unsafe extern "system" {
         lpParam: *mut c_void,
     ) -> HWND;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn FindWindowW(lpClassName: LPCWSTR, lpWindowName: LPCWSTR) -> HWND;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn SetWindowTextW(hWnd: HWND, lpString: LPCWSTR) -> BOOL;
@@ -434,8 +508,16 @@ unsafe extern "system" {
     pub fn GetClipboardData(uFormat: UINT) -> HANDLE;
     pub fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
     pub fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
+    /// Перечислить форматы открытого буфера (0 — начать заново).
+    pub fn EnumClipboardFormats(format: UINT) -> UINT;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn GetKeyboardLayout(idThread: DWORD) -> HKL;
+    /// Синхронное состояние клавиши (тумблеры: CapsLock/NumLock).
+    pub fn GetKeyState(nVirtKey: i32) -> i16;
+    /// Асинхронное (физическое) состояние клавиши, старший бит — зажата.
+    pub fn GetAsyncKeyState(nVirtKey: i32) -> i16;
+    /// Контекст фокуса/каретки GUI-потока (win/focus.rs).
+    pub fn GetGUIThreadInfo(idThread: DWORD, lpgui: *mut GUITHREADINFO) -> BOOL;
     pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HANDLE;
     pub fn DestroyIcon(hIcon: HANDLE) -> BOOL;
     pub fn CreatePopupMenu() -> HANDLE; // HMENU
@@ -456,6 +538,36 @@ unsafe extern "system" {
         hWnd: HWND,
         lptpm: *const c_void,
     ) -> UINT;
+    pub fn SystemParametersInfoW(
+        uiAction: UINT,
+        uiParam: UINT,
+        pvParam: *mut c_void,
+        fWinIni: UINT,
+    ) -> BOOL;
+    pub fn AdjustWindowRect(lpRect: *mut RECT, dwStyle: DWORD, bMenu: BOOL) -> BOOL;
+    pub fn SetWindowPos(
+        hWnd: HWND,
+        hWndInsertAfter: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        uFlags: UINT,
+    ) -> BOOL;
+    pub fn SetWindowLongPtrW(hWnd: HWND, nIndex: i32, dwNewLong: isize) -> isize;
+    pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: i32) -> isize;
+    pub fn SetScrollInfo(hWnd: HWND, nBar: i32, lpsi: *const SCROLLINFO, fRedraw: BOOL) -> i32;
+    pub fn GetScrollInfo(hWnd: HWND, nBar: i32, lpsi: *mut SCROLLINFO) -> BOOL;
+    pub fn ScrollWindowEx(
+        hWnd: HWND,
+        dx: i32,
+        dy: i32,
+        prcScroll: *const RECT,
+        prcClip: *const RECT,
+        hrgnUpdate: HANDLE,
+        prcUpdate: *mut RECT,
+        flags: UINT,
+    ) -> BOOL;
 }
 
 #[link(name = "shell32")]
@@ -476,6 +588,7 @@ unsafe extern "system" {
     pub fn DeleteDC(hdc: HANDLE) -> BOOL;
     pub fn DeleteObject(hObject: HANDLE) -> BOOL;
     pub fn SelectObject(hdc: HANDLE, hgdiobj: HANDLE) -> HANDLE;
+    pub fn GetStockObject(iObject: i32) -> HANDLE;
     pub fn GetDC(hWnd: HWND) -> HANDLE;
     pub fn ReleaseDC(hWnd: HWND, hdc: HANDLE) -> i32;
     pub fn SetPixel(hdc: HANDLE, x: i32, y: i32, color: DWORD) -> DWORD;
@@ -511,6 +624,18 @@ unsafe extern "system" {
     ) -> BOOL;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    pub fn AttachConsole(dwProcessId: DWORD) -> BOOL;
+    pub fn GetStdHandle(nStdHandle: DWORD) -> HANDLE;
+    pub fn SetStdHandle(nStdHandle: DWORD, hHandle: HANDLE) -> BOOL;
+    pub fn CreateFileW(
+        lpFileName: LPCWSTR,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: *const c_void,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: HANDLE,
+    ) -> HANDLE;
 }
 
 #[link(name = "winhttp")]

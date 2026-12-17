@@ -20,25 +20,115 @@ use crate::core::settings::Settings;
 use crate::ui::ConfirmationModel;
 use crate::win::ffi::*;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Диалог подтверждения правок: вернуть текст с отмеченными правками.
 ///
 /// `None` — пользователь отменил («Оставить как есть»). Окно модальное;
 /// сигнатура повторяет `PySide6`-версию P_Switcher (original, edits, warning).
+///
+/// Диалог всегда открывается в выделенном потоке: вызывающий (поток фоновой
+/// проверки) блокируется до ответа, но ни хук, ни трей не крутят вложенный
+/// цикл сообщений.
 pub fn confirm_edits(model: &ConfirmationModel) -> Option<String> {
-    let runner = DialogRunner::new(ConfirmDialog::new(model));
-    runner.run()
+    // сериализация: второе окно подтверждения ждёт закрытия первого, а не
+    // открывается поверх (фоновые проверки идут в своих потоках)
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let model = model.clone();
+    run_dialog_blocking(move || DialogRunner::new(ConfirmDialog::new(&model)).run()).flatten()
 }
 
-/// Окно настроек: показать текущие, вернуть изменённые.
+/// Окно настроек: показать текущие, вернуть изменённые (блокирующий вариант —
+/// тесты и диагностика; трей использует [`edit_settings_detached`]).
 ///
 /// `None` — отмена. Разделы (вкладки по вертикали, единый скролл):
 /// автозамена, горячие клавиши, онлайн-проверка, AI-подключения,
 /// исключения, словари, шаблоны, буфер обмена.
 pub fn edit_settings(settings: &Settings) -> Option<Settings> {
-    let runner = DialogRunner::new(SettingsDialog::new(settings));
-    runner.run()
+    let settings = settings.clone();
+    run_dialog_blocking(move || DialogRunner::new(SettingsDialog::new(&settings)).run()).flatten()
+}
+
+/// Открыть окно настроек в выделенном потоке, не блокируя вызывающего (трей).
+///
+/// Повторное открытие, пока окно живо, игнорируется (возврат `false`) —
+/// второе окно того же класса не создаётся. По кнопке «Сохранить» в потоке
+/// окна вызывается `on_saved` с новыми настройками (применять их —
+/// решение вызывающего, обычно `runtime.apply_settings`).
+///
+/// Раньше цикл сообщений окна крутился в потоке трея внутри обработчика
+/// меню: любая задержка/паника там замораживала или убивала трей, а вызов
+/// `runtime.settings()` перед окном блокировался навсегда, если мьютекс
+/// состояния держала фоновая проверка, — «программа падает, экран настроек
+/// не появляется». Теперь окно живёт своей нитью и трей остаётся живым.
+pub fn edit_settings_detached(
+    settings: &Settings,
+    on_saved: impl FnOnce(Settings) + Send + 'static,
+) -> bool {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if !take_slot(&OPEN) {
+        crate::core::logging::global()
+            .info("окно настроек уже открыто — повторный запрос игнорируется");
+        return false; // окно уже открыто
+    }
+    let settings = settings.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pswitch-settings".into())
+        .spawn(move || {
+            let _slot = SlotGuard(&OPEN);
+            // паника в этом потоке ВНЕ wnd_proc (например, в подгонке размера
+            // окна после CreateWindowExW) раньше молча убивала поток: окно
+            // разрушалось («мигнуло и исчезло»), в журнале — ни строки.
+            // Перехват: сообщение об ошибке в журнал + на экран
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                crate::core::logging::global().info("открываю окно настроек (отдельный поток)");
+                let out = DialogRunner::new(SettingsDialog::new(&settings)).run();
+                crate::core::logging::global().info(&format!(
+                    "окно настроек закрыто: применено={}",
+                    out.is_some()
+                ));
+                out
+            }));
+            match result {
+                Ok(Some(new)) => on_saved(new),
+                Ok(None) => {}
+                Err(err) => {
+                    let text = panic_text(&err);
+                    crate::core::logging::global().error(&format!(
+                        "поток окна настроек погиб (паника вне wnd_proc): {text}"
+                    ));
+                    // видимая диагностика: без неё пользователь видит только
+                    // «мигнуло и исчезло»
+                    const MB_ICONERROR: DWORD = 0x0000_0010;
+                    let box_text = wide_text(&format!(
+                        "Окно настроек аварийно закрылось.\n\
+                         Причина: {text}\n\
+                         Журнал: %APPDATA%\\P_Switcher\\pswitch.log"
+                    ));
+                    let caption = wide_text("P_Switcher");
+                    unsafe {
+                        MessageBoxW(
+                            std::ptr::null_mut(),
+                            box_text.as_ptr(),
+                            caption.as_ptr(),
+                            MB_ICONERROR,
+                        );
+                    }
+                }
+            }
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(_) => {
+            OPEN.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 /// Окно буфера обмена и шаблонов (задача 18): история копирований
@@ -46,11 +136,99 @@ pub fn edit_settings(settings: &Settings) -> Option<Settings> {
 ///
 /// Вставка записи — через runtime (буфер + Ctrl+V). Список перечитывается
 /// кнопкой «Обновить» (перестроение снаружи message loop, как в P_Switcher).
+/// Блокирующий вариант — тесты и диагностика; трей использует
+/// [`clipboard_window_detached`].
 pub fn clipboard_window(runtime: &crate::runtime::Runtime) {
-    clipboard_window_with_runtime(runtime);
+    unsafe { set_clipboard_runtime(runtime as *const _) };
+    let _bridge = ClipBridgeGuard;
+    DialogRunner::new(ClipboardDialog::new(runtime)).run();
+}
+
+/// Открыть окно буфера обмена в выделенном потоке, не блокируя трей.
+///
+/// `Arc<Runtime>` переносится в поток окна и держит его живым всё время
+/// работы окна: указатель моста `CLIPBOARD_RUNTIME` валиден, пока поток
+/// существует (мост снимается строго раньше освобождения `Arc`).
+/// Повторное открытие, пока окно живо, игнорируется (возврат `false`).
+pub fn clipboard_window_detached(runtime: std::sync::Arc<crate::runtime::Runtime>) -> bool {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if !take_slot(&OPEN) {
+        return false; // окно уже открыто
+    }
+    let spawned = std::thread::Builder::new()
+        .name("pswitch-clipboard".into())
+        .spawn(move || {
+            let _slot = SlotGuard(&OPEN);
+            // та же защита, что и у окна настроек: паника вне wnd_proc не
+            // должна молча убивать поток (окно «мигало и исчезало»)
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let runtime: &crate::runtime::Runtime = runtime.as_ref();
+                unsafe { set_clipboard_runtime(runtime as *const _) };
+                // порядок разрушения (обратный объявлению): мост -> слот -> Arc
+                let _bridge = ClipBridgeGuard;
+                DialogRunner::new(ClipboardDialog::new(runtime)).run();
+            }));
+            if let Err(err) = result {
+                crate::core::logging::global().error(&format!(
+                    "поток окна буфера погиб (паника вне wnd_proc): {}",
+                    panic_text(&err)
+                ));
+            }
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(_) => {
+            OPEN.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 // --- инфраструктура диалогов ---
+
+/// Выполнить диалог в выделенном потоке и дождаться результата.
+///
+/// `None` — поток диалога не смог стартовать или погиб (паника вне wnd_proc):
+/// трактуется как «отмена», процесс продолжает жить.
+fn run_dialog_blocking<R: Send + 'static>(run: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("pswitch-dialog".into())
+        .spawn(move || {
+            let _ = tx.send(run());
+        });
+    match spawned {
+        Ok(handle) => {
+            let _ = handle.join();
+            rx.recv().ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Занять слот «окно этого класса уже открыто»: `false` — окно есть.
+fn take_slot(slot: &AtomicBool) -> bool {
+    !slot.swap(true, Ordering::AcqRel)
+}
+
+/// Возвращает слот при выходе из потока окна (в том числе при панике).
+struct SlotGuard(&'static AtomicBool);
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Снимает мост runtime при выходе из потока окна буфера (и при панике):
+/// указатель `CLIPBOARD_RUNTIME` не должен пережить `Arc<Runtime>`.
+struct ClipBridgeGuard;
+impl Drop for ClipBridgeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = CLIPBOARD_RUNTIME.lock() {
+            *slot = None;
+        }
+    }
+}
 
 /// Общий каркас модального диалога: класс + окно + message loop.
 struct DialogRunner<T> {
@@ -75,18 +253,31 @@ impl<T: DialogImpl> DialogRunner<T> {
                 hInstance: hinstance,
                 hIcon: std::ptr::null_mut(),
                 hCursor: LoadCursorW(std::ptr::null_mut(), 32512 as LPCWSTR),
-                hbrBackground: std::ptr::null_mut(), // COLOR_BTNFACE+1
+                // Системная кисть «лицо кнопки» (COLOR_BTNFACE+1): без неё
+                // WM_ERASEBKGND не рисует фон, и клиентская область остаётся
+                // незакрашенной — «белый экран» окна диалога.
+                hbrBackground: (COLOR_BTNFACE + 1) as HANDLE,
                 lpszMenuName: std::ptr::null(),
                 lpszClassName: class_name.as_ptr(),
             };
             RegisterClassW(&wc);
             let (title, w, h) = T::title_size(&self.state);
-            let title16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let title16 = wide_text(&title);
             // центрирование: экран − окно / 2
             let sw = GetSystemMetrics(0); // SM_CXSCREEN
             let sh = GetSystemMetrics(1); // SM_CYSCREEN
             let x = (sw - w) / 2;
             let y = (sh - h) / 2;
+            // Состояние устанавливаем ДО создания окна: WM_CREATE доставляется
+            // внутри CreateWindowExW, и только при уже готовом STATE в TLS
+            // wnd_proc вызовет build() и создаст контролы. Раньше состояние
+            // ставилось после CreateWindowExW — build() не запускался, окно
+            // открывалось пустым (белый экран панели настроек).
+            STATE.with(|s| {
+                *s.borrow_mut() = Some(Box::new(DialogState {
+                    inner: &mut self.state as *mut T as *mut c_void,
+                }))
+            });
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 class_name.as_ptr(),
@@ -101,25 +292,139 @@ impl<T: DialogImpl> DialogRunner<T> {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            STATE.with(|s| {
-                *s.borrow_mut() = Some(Box::new(DialogState {
-                    hwnd,
-                    inner: &mut self.state as *mut T as *mut c_void,
-                }))
-            });
+            if hwnd.is_null() {
+                // окно не создалось: снять состояние (иначе цикл не завершится
+                // чисто) и вернуть «отмену»; причина — в журнал
+                let err = GetLastError();
+                crate::core::logging::global().warn(&format!(
+                    "окно {:?} не создано: GetLastError={err}",
+                    T::CLASS
+                ));
+                STATE.with(|s| *s.borrow_mut() = None);
+                return self.state.result();
+            }
+            // Подгонка окна под фактический контент (build() отмерил высоту):
+            // клиентская область -> размер окна с рамкой (AdjustWindowRect),
+            // потолок — рабочая область экрана; не влезло — вертикальный
+            // скролл (кнопки/разделы больше не остаются за границей окна).
+            if let Some((cw, ch)) = self.state.desired_client_size() {
+                let mut area = RECT::default();
+                let has_area = SystemParametersInfoW(
+                    SPI_GETWORKAREA,
+                    0,
+                    &mut area as *mut RECT as *mut c_void,
+                    0,
+                );
+                let (max_w, max_h) = if has_area != 0 {
+                    (
+                        (area.right - area.left).max(320),
+                        (area.bottom - area.top).max(240),
+                    )
+                } else {
+                    (sw, sh)
+                };
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: cw,
+                    bottom: ch.min(max_h),
+                };
+                AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
+                let scrolled = ch > max_h;
+                // при вертикальной полосе клиент ужимается по ширине на её
+                // толщину (SM_CXVSCROLL=2) — расширяем окно, чтобы поля
+                // шириной 530 не обрезались справа
+                let mut ww = (rect.right - rect.left).min(max_w);
+                if scrolled {
+                    ww += GetSystemMetrics(2); // SM_CXVSCROLL
+                }
+                let wh = rect.bottom - rect.top;
+                let x = (sw - ww) / 2;
+                let y = (sh - wh) / 2;
+                MoveWindow(hwnd, x.max(0), y.max(0), ww, wh, 0);
+                if scrolled {
+                    let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                    SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_VSCROLL as isize);
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+                let client_h = ch.min(max_h);
+                self.state.init_scroll(hwnd, client_h);
+                crate::core::logging::global().info(&format!(
+                    "окно {:?}: контент {cw}x{ch}, окно {ww}x{wh}, скролл: {scrolled}",
+                    T::CLASS
+                ));
+            }
             ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd); // немедленная отрисовка, без ожидания WM_PAINT
+            // окно открыто из потока трея/фоновой проверки: без явного
+            // перевода фокуса оно может остаться без ввода (фоновая замена
+            // «пытается открыться и закрывается» выглядела так же); окно
+            // процесса в foreground — перевод фокуса разрешён
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            crate::core::logging::global().info(&format!("окно {:?} открыто", T::CLASS));
             let mut msg = MSG::default();
             loop {
                 let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
                 if r <= 0 {
+                    // -1 — ошибка очереди сообщений (не WM_QUIT): причина —
+                    // в журнал; раньше цикл молча рвался, окно закрывалось
+                    if r < 0 {
+                        let err = GetLastError();
+                        crate::core::logging::global()
+                            .warn(&format!("GetMessage окна {:?}: ошибка {err}", T::CLASS));
+                    } else {
+                        // WM_QUIT в очереди потока диалога — не должно
+                        // случаться (его публикует только трей/хук себе);
+                        // фиксируем, чтобы увидеть, если начнётся
+                        crate::core::logging::global().info(&format!(
+                            "окно {:?}: WM_QUIT в очереди потока диалога",
+                            T::CLASS
+                        ));
+                    }
                     break;
                 }
-                if STATE.with(|s| s.borrow().as_ref().is_none()) {
-                    break; // диалог закрыт
-                }
+                // try_borrow вместо borrow: при вложенном dispatch (SendMessage
+                // из обработчика) borrow_mut ещё активен, и borrow() паниковал
+                // бы — паника в цикле молча убивала бы поток (окно «мигало»)
+                let dialog_closed = STATE.with(|s| {
+                    s.try_borrow()
+                        .map(|b| b.as_ref().is_none())
+                        .unwrap_or(false)
+                });
                 TranslateMessage(&msg);
+                // доставляем сообщение ДАЖЕ если диалог уже закрыт: раньше
+                // уже извлечённое сообщение терялось (например, WM_TIMER)
                 DispatchMessageW(&msg);
+                if IsWindow(hwnd) == 0 {
+                    crate::core::logging::global()
+                        .info(&format!("окно {:?}: разрушено, цикл завершён", T::CLASS));
+                    break; // окно разрушено — WM_QUIT от диалога не публикуем:
+                    // попавший в очередь WM_QUIT остановил бы и трей
+                }
+                if dialog_closed {
+                    crate::core::logging::global().info(&format!(
+                        "окно {:?}: состояние снято до dispatch, цикл завершён",
+                        T::CLASS
+                    ));
+                    break;
+                }
             }
+            // гарантированная уборка на любом пути выхода (в т.ч. WM_QUIT):
+            // разрушить окно и снять состояние, иначе TLS останется с указателем
+            // на умерший стек DialogRunner
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd); // WM_DESTROY снимет STATE
+            }
+            STATE.with(|s| *s.borrow_mut() = None);
             self.state.result()
         }
     }
@@ -127,7 +432,6 @@ impl<T: DialogImpl> DialogRunner<T> {
 
 /// Состояние активного диалога (в TLS, ptr на T).
 struct DialogState {
-    hwnd: HWND,
     inner: *mut c_void,
 }
 
@@ -142,10 +446,25 @@ trait DialogImpl: Sized {
     const CLASS: &'static str;
     /// Заголовок и размер (w, h).
     fn title_size(&self) -> (String, i32, i32);
+
     /// Создать контролы (вызывается в WM_NCCREATE..WM_CREATE).
     fn build(&mut self, hwnd: HWND);
     /// Процедура окна: команды контролов.
     fn on_command(&mut self, hwnd: HWND, cmd: i32);
+    /// Желаемый размер клиентской области после `build` (None — не менять).
+    ///
+    /// Окно настроек отмеряет контент при создании контролов: высота окна
+    /// подгоняется под фактический контент (с потолком — рабочая область
+    /// экрана), иначе нижние разделы и кнопки остаются за границей окна.
+    fn desired_client_size(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// Настроить вертикальный скролл под фактическую клиентскую область.
+    fn init_scroll(&mut self, _hwnd: HWND, _client_h: i32) {}
+    /// Вертикальный скролл контента (WM_VSCROLL, wparam — код/позиция).
+    fn on_vscroll(&mut self, _hwnd: HWND, _wparam: WPARAM) {}
+    /// Пересчитать скролл под новый размер окна (WM_SIZE).
+    fn on_size(&mut self, _hwnd: HWND) {}
     /// Результат после закрытия.
     type Output;
     fn result(self) -> Self::Output;
@@ -158,25 +477,71 @@ trait DialogImpl: Sized {
     ) -> LRESULT {
         match msg {
             WM_CREATE => {
-                with_state(|s| {
-                    // безопасно: ptr на T жив, пока жив DialogRunner
-                    let inner = s.inner as *mut Self;
-                    unsafe { (*inner).build(hwnd) };
-                });
+                // паника внутри wnd_proc (extern "system") уводит процесс в
+                // abort: перехватываем, пишем в журнал и закрываем окно
+                let ok = guarded(hwnd, "создание контролов", |d: &mut Self| d.build(hwnd));
+                if !ok {
+                    // окно иначе «мигает и исчезает» без объяснений: показать
+                    // причину пользователю (в release stderr — NUL), затем
+                    // закрыть; окно-владелец не назначаем — WM_CREATE ещё
+                    // внутри CreateWindowExW
+                    const MB_ICONERROR: DWORD = 0x0000_0010;
+                    let text = wide_text(
+                        "Не удалось создать окно (сбой при построении интерфейса).\n\
+                         Подробности: журнал %APPDATA%\\P_Switcher\\pswitch.log",
+                    );
+                    let caption = wide_text("P_Switcher");
+                    unsafe {
+                        MessageBoxW(
+                            std::ptr::null_mut(),
+                            text.as_ptr(),
+                            caption.as_ptr(),
+                            MB_ICONERROR,
+                        );
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                }
                 0
             }
             WM_COMMAND => {
                 let cmd = (wparam & 0xFFFF) as i32;
-                with_state(|s| {
-                    let inner = s.inner as *mut Self;
-                    unsafe { (*inner).on_command(hwnd, cmd) };
+                guarded(hwnd, "команда диалога", |d: &mut Self| {
+                    d.on_command(hwnd, cmd)
                 });
                 0
             }
-            WM_CLOSE | WM_DESTROY => {
+            WM_VSCROLL => {
+                guarded(hwnd, "скролл диалога", |d: &mut Self| {
+                    d.on_vscroll(hwnd, wparam)
+                });
+                0
+            }
+            WM_SIZE => {
+                guarded(
+                    hwnd,
+                    "изменение размера диалога",
+                    |d: &mut Self| d.on_size(hwnd),
+                );
+                0
+            }
+            WM_CLOSE => {
+                // крестик/Alt+F4: снять состояние и разрушить окно. Важно:
+                // DestroyWindow — строго ПОСЛЕ завершения STATE.with, чтобы
+                // WM_DESTROY не получил вложенный borrow_mut (внутри wnd_proc
+                // unwind невозможен — паника уводила бы процесс в abort).
+                // В журнал: отличить «Сохранить/Отмена» (предыдущая строка
+                // журнала — команда 101/102) от паники guarded («паника в
+                // диалоге: …») и от закрытия извне (предыдущих строк нет)
+                crate::core::logging::global().info(&format!("окно {:?}: WM_CLOSE", Self::CLASS));
                 STATE.with(|s| *s.borrow_mut() = None);
                 unsafe { DestroyWindow(hwnd) };
-                unsafe { PostMessageW(hwnd, WM_QUIT, 0, 0) };
+                0
+            }
+            WM_DESTROY => {
+                // окно разрушено (в т.ч. извне): снять состояние. WM_QUIT здесь
+                // НЕ публикуем: цикл диалога завершается по IsWindow/STATE, а
+                // WM_QUIT, оставшийся в очереди, останавливал бы и трей
+                STATE.with(|s| *s.borrow_mut() = None);
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -185,11 +550,58 @@ trait DialogImpl: Sized {
 }
 
 /// Достать состояние диалога в TLS (внутри процедуры).
+///
+/// `try_borrow_mut` вместо `borrow_mut`: edit-контрол, создаваемый с текстом
+/// (или получающий WM_SETTEXT), шлёт родителю EN_CHANGE/EN_UPDATE как
+/// WM_COMMAND СИНХРОННО — прямо посреди WM_CREATE, пока `build()` ещё держит
+/// borrow_mut. Раньше вложенный borrow_mut паниковал «already borrowed»,
+/// guarded перехватывал панику, ставил WM_CLOSE в очередь — и окно настроек
+/// закрывалось само сразу после открытия («мигало и исчезало», ~31 паника
+/// «команда диалога» на каждое открытие по журналу v0.1.9). Вложенная
+/// доставка во время build — шум создания контролов (id 0, on_command его
+/// игнорирует): просто пропускаем обработчик. `None` при пустом STATE —
+/// прежняя семантика (guarded вернёт true, окно не закрывается).
 fn with_state<R>(f: impl FnOnce(&mut DialogState) -> R) -> Option<R> {
     STATE.with(|s| {
-        let mut guard = s.borrow_mut();
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None; // вложенный dispatch: обработчик уже занят, пропустить
+        };
         guard.as_mut().map(|st| f(st))
     })
+}
+
+/// `with_state` + перехват паники: вернуть `false` и закрыть окно, не дав
+/// панике развернуться сквозь `extern "system"` (abort процесса).
+///
+/// Захваченная паника пишется в журнал; RefCell-заимствование освобождается
+/// при unwind, так что состояние остаётся консистентным.
+fn guarded<T>(hwnd: HWND, what: &str, f: impl FnOnce(&mut T)) -> bool {
+    let run = AssertUnwindSafe(|| {
+        with_state(|s| {
+            // безопасно: ptr на T жив, пока жив DialogRunner этого потока
+            f(unsafe { &mut *(s.inner as *mut T) })
+        })
+    });
+    match catch_unwind(run) {
+        Ok(_) => true,
+        Err(_) => {
+            crate::core::logging::global().warn(&format!("паника в диалоге: {what}"));
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            false
+        }
+    }
+}
+
+/// Текст паники для журнала (payload — &str, String или что-то ещё);
+/// сообщений пользователя здесь не бывает, только разработческие строки.
+fn panic_text(err: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = err.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = err.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "неизвестный payload".into()
+    }
 }
 
 // --- окно подтверждения правок (задача 17) ---
@@ -224,12 +636,7 @@ impl ConfirmDialog {
 
     /// Обновить панель результата по галочкам.
     fn refresh_result(&mut self) {
-        let text: Vec<u16> = self
-            .model
-            .applied_text()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let text = wide_text(&self.model.applied_text());
         unsafe { SetWindowTextW(self.result_view, text.as_ptr()) };
     }
 
@@ -269,13 +676,10 @@ impl DialogImpl for ConfirmDialog {
             let mut y = 10;
             // предупреждение о слишком многих правках
             if self.model.too_many_edits {
-                let warn: Vec<u16> = format!(
+                let warn = wide_text(&format!(
                     "Предупреждение: слишком много правок ({}) — проверьте каждую внимательно",
                     self.model.edits.len()
-                )
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+                ));
                 CreateWindowExW(
                     0,
                     static_control(),
@@ -293,10 +697,7 @@ impl DialogImpl for ConfirmDialog {
                 y += 40;
             }
             // исходный текст
-            let src_label: Vec<u16> = "Исходный текст:"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let src_label = wide_text("Исходный текст:");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -311,12 +712,7 @@ impl DialogImpl for ConfirmDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            let src16: Vec<u16> = self
-                .model
-                .original
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let src16 = wide_text(&self.model.original);
             CreateWindowExW(
                 0,
                 edit_control(),
@@ -332,10 +728,7 @@ impl DialogImpl for ConfirmDialog {
                 std::ptr::null_mut(),
             );
             // результат
-            let res_label: Vec<u16> = "Результат (отмеченные правки):"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let res_label = wide_text("Результат (отмеченные правки):");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -371,7 +764,7 @@ impl DialogImpl for ConfirmDialog {
                 .iter()
                 .enumerate()
                 .map(|(i, label)| {
-                    let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let text = wide_text(label);
                     CreateWindowExW(
                         0,
                         button_control(),
@@ -390,10 +783,7 @@ impl DialogImpl for ConfirmDialog {
                 .collect();
             y += (labels.len() as i32) * 24 + 30;
             // кнопки: «Заменить» и «Оставить как есть»
-            let apply: Vec<u16> = "Заменить"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let apply = wide_text("Заменить");
             CreateWindowExW(
                 0,
                 button_control(),
@@ -408,10 +798,7 @@ impl DialogImpl for ConfirmDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            let cancel: Vec<u16> = "Оставить как есть"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let cancel = wide_text("Оставить как есть");
             CreateWindowExW(
                 0,
                 button_control(),
@@ -445,16 +832,16 @@ impl DialogImpl for ConfirmDialog {
         }
     }
 
-    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+    fn on_command(&mut self, hwnd: HWND, cmd: i32) {
         match cmd {
             Self::BTN_APPLY => {
                 self.sync_from_checks();
                 self.applied = Some(self.model.applied_text());
-                close_active();
+                close_active(hwnd);
             }
             Self::BTN_CANCEL => {
                 self.applied = None;
-                close_active();
+                close_active(hwnd);
             }
             c if c >= Self::FIRST_CHECK => {
                 // галочка: пересчитать результат
@@ -470,16 +857,15 @@ impl DialogImpl for ConfirmDialog {
     }
 }
 
-/// Закрыть активный диалог (кнопкой): очистить TLS и уничтожить окно.
-fn close_active() {
-    with_state(|s| {
-        let hwnd = s.hwnd;
-        unsafe {
-            DestroyWindow(hwnd);
-            PostMessageW(hwnd, WM_QUIT, 0, 0);
-        };
-    });
-    STATE.with(|s| *s.borrow_mut() = None);
+/// Закрыть активный диалог кнопкой: поставить `WM_CLOSE` в очередь.
+///
+/// Синхронно трогать STATE из `on_command` нельзя: обработчик выполняется
+/// внутри `with_state` (активен `borrow_mut` TLS), вложенное заимствование
+/// паникует, а паника в wnd_proc (`extern "system"`) уводит процесс в abort —
+/// приложение молча закрывалось при нажатии «Сохранить»/«Отмена».
+/// `WM_CLOSE` обрабатывается циклом позже, вне активных заимствований.
+fn close_active(hwnd: HWND) {
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
 }
 
 /// Класс «Static».
@@ -507,6 +893,16 @@ fn to_wide(s: &str) -> LPCWSTR {
     Box::into_raw(wide.into_boxed_slice()) as *mut u16
 }
 
+/// Текст для окна/меню/подсказки (UTF-16, NUL-терминированный): типографские
+/// спецсимволы («…», «→», «—», «⏎», ««»») заменены на обычную раскладку —
+/// системные шрифты контролов Win32 рисуют их нестабильно (задача 31).
+fn wide_text(text: &str) -> Vec<u16> {
+    crate::ui::plain_text(text)
+        .encode_utf16()
+        .chain([0])
+        .collect()
+}
+
 // --- окно настроек (задача 16) ---
 
 /// Окно настроек: контролы полей + «Сохранить»/«Отмена».
@@ -521,6 +917,12 @@ struct SettingsDialog {
     /// Сработало ли «Сохранить».
     saved: bool,
     hwnd: HWND,
+    /// Отмеренная высота контента (конец build); окно подгоняется под неё.
+    content_h: i32,
+    /// Текущий сдвиг контента при скролле (вверх, px).
+    scroll_top: i32,
+    /// Диапазон скролла: контент - клиентская область (0 — скролл не нужен).
+    scroll_max: i32,
     // контролы по разделам
     autoreplace_check: HWND,
     min_len_edit: HWND,
@@ -558,6 +960,9 @@ impl SettingsDialog {
             initial: settings.clone(),
             saved: false,
             hwnd: std::ptr::null_mut(),
+            content_h: 0,
+            scroll_top: 0,
+            scroll_max: 0,
             autoreplace_check: std::ptr::null_mut(),
             min_len_edit: std::ptr::null_mut(),
             hotkey_edits: Vec::new(),
@@ -699,6 +1104,41 @@ impl SettingsDialog {
     }
 }
 
+impl SettingsDialog {
+    /// Видимая высота (шаг SB_PAGE): клиентская область окна.
+    fn page(&self) -> i32 {
+        let mut rc = RECT::default();
+        if self.hwnd.is_null() {
+            return 400;
+        }
+        unsafe {
+            if GetClientRect(self.hwnd, &mut rc) != 0 {
+                return (rc.bottom - rc.top).max(40);
+            }
+        }
+        400
+    }
+
+    /// Обновить ползунок вертикальной прокрутки по scroll_max/scroll_top.
+    fn apply_scroll_info(&self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let si = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as UINT,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+            nMin: 0,
+            nMax: self.scroll_max,
+            nPage: self.page() as UINT,
+            nPos: self.scroll_top,
+            nTrackPos: 0,
+        };
+        unsafe {
+            SetScrollInfo(self.hwnd, SB_VERT, &si, 1);
+        }
+    }
+}
+
 impl DialogImpl for SettingsDialog {
     const CLASS: &'static str = "PswSettingsDlg";
     type Output = Option<Settings>;
@@ -707,15 +1147,93 @@ impl DialogImpl for SettingsDialog {
         ("Настройки P_Switcher".into(), 560, 640)
     }
 
+    /// Клиентская область под фактический контент: 550 = 10 + 530 + 10.
+    fn desired_client_size(&self) -> Option<(i32, i32)> {
+        Some((550, self.content_h.max(200)))
+    }
+
+    /// Диапазон скролла: контент минус клиентская область.
+    fn init_scroll(&mut self, _hwnd: HWND, client_h: i32) {
+        self.scroll_max = (self.content_h - client_h).max(0);
+        self.apply_scroll_info();
+    }
+
+    /// Пересчитать диапазон после изменения размера окна пользователем.
+    fn on_size(&mut self, hwnd: HWND) {
+        if self.scroll_max == 0 && self.content_h == 0 {
+            return;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            if GetClientRect(hwnd, &mut rc) != 0 {
+                self.scroll_max = (self.content_h - (rc.bottom - rc.top)).max(0);
+                if self.scroll_top > self.scroll_max {
+                    self.scroll_top = self.scroll_max;
+                }
+                self.apply_scroll_info();
+            }
+        }
+    }
+
+    /// WM_VSCROLL: сдвинуть контент и ползунок (ScrollWindowEx двигает
+    /// дочерние окна; их HWND и координаты остаются консистентными).
+    fn on_vscroll(&mut self, hwnd: HWND, wparam: WPARAM) {
+        let code = wparam & 0xFFFF;
+        let mut new_top = self.scroll_top;
+        match code {
+            SB_LINEUP => new_top -= 24,
+            SB_LINEDOWN => new_top += 24,
+            SB_PAGEUP => new_top -= self.page(),
+            SB_PAGEDOWN => new_top += self.page(),
+            SB_THUMBPOSITION | SB_THUMBTRACK => {
+                new_top = ((wparam >> 16) & 0xFFFF) as i32;
+            }
+            _ => return, // SB_ENDSCROLL и пр. — ничего не двигаем
+        }
+        new_top = new_top.clamp(0, self.scroll_max);
+        let delta = new_top - self.scroll_top;
+        if delta == 0 {
+            return;
+        }
+        unsafe {
+            ScrollWindowEx(
+                hwnd,
+                0,
+                -delta,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                SW_SCROLLCHILDREN | SW_INVALIDATE,
+            );
+        }
+        self.scroll_top = new_top;
+        self.apply_scroll_info();
+    }
+    /// Создать контролы (вызывается в WM_CREATE).
     fn build(&mut self, hwnd: HWND) {
         use crate::core::settings::Settings as S;
         let s: &S = &self.initial;
         self.hwnd = hwnd;
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null_mut());
+            // стандартный GUI-шрифт: без WM_SETFONT контролы рисуются
+            // системным растровым шрифтом (кириллица — нестабильно/мусор)
+            let font = GetStockObject(DEFAULT_GUI_FONT);
+            // ошибка создания контрола: в журнал (класс, y, GetLastError) —
+            // «пустое окно настроек» без этого не диагностируется
+            macro_rules! log_failed {
+                ($what:expr, $y:expr) => {{
+                    let err = GetLastError();
+                    crate::core::logging::global().warn(&format!(
+                        "контрол {} (y={}) не создан: GetLastError={err}",
+                        $what, $y
+                    ));
+                }};
+            }
             let mut y = 10;
             let mut label = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     static_control(),
@@ -730,17 +1248,21 @@ impl DialogImpl for SettingsDialog {
                     hinstance,
                     std::ptr::null_mut(),
                 );
+                if h.is_null() {
+                    log_failed!("Static", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
                 *y += 22;
                 h
             };
             let label = &mut label;
             let mut edit = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     edit_control(),
                     wide.as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
                     10,
                     *y,
                     530,
@@ -750,12 +1272,50 @@ impl DialogImpl for SettingsDialog {
                     hinstance,
                     std::ptr::null_mut(),
                 );
+                if h.is_null() {
+                    log_failed!("Edit", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
                 *y += 26;
                 h
             };
             let edit = &mut edit;
+            // многострочный список (исключения/шаблоны/fallback-модели):
+            // однострочный Edit не отображает переносы — строки списка
+            // слипались, а сохранение теряло всё, кроме первой
+            let mut multiline = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
+                let wide = wide_text(text);
+                let h = CreateWindowExW(
+                    0,
+                    edit_control(),
+                    wide.as_ptr(),
+                    WS_CHILD
+                        | WS_VISIBLE
+                        | WS_BORDER
+                        | WS_TABSTOP
+                        | WS_VSCROLL
+                        | ES_MULTILINE
+                        | ES_AUTOVSCROLL
+                        | ES_WANTRETURN,
+                    10,
+                    *y,
+                    530,
+                    56,
+                    hwnd,
+                    0 as HANDLE,
+                    hinstance,
+                    std::ptr::null_mut(),
+                );
+                if h.is_null() {
+                    log_failed!("Edit (multiline)", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
+                *y += 60;
+                h
+            };
+            let multiline = &mut multiline;
             let mut check = |text: &str, hwnd: HWND, y: &mut i32, checked: bool| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     button_control(),
@@ -770,6 +1330,10 @@ impl DialogImpl for SettingsDialog {
                     hinstance,
                     std::ptr::null_mut(),
                 );
+                if h.is_null() {
+                    log_failed!("Button (checkbox)", *y);
+                }
+                SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
                 SendMessageW(
                     h,
                     BM_SETCHECK,
@@ -879,7 +1443,7 @@ impl DialogImpl for SettingsDialog {
                 .as_ref()
                 .map(|p| p.fallback_models.join("\r\n"))
                 .unwrap_or_default();
-            self.ai_fallback_edit = edit(&fallback, hwnd, &mut y);
+            self.ai_fallback_edit = multiline(&fallback, hwnd, &mut y);
             label("AI: таймаут, сек:", hwnd, &mut y);
             self.ai_timeout_edit = edit(
                 &active.map(|p| p.timeout_s.to_string()).unwrap_or_default(),
@@ -893,9 +1457,9 @@ impl DialogImpl for SettingsDialog {
                 hwnd,
                 &mut y,
             );
-            self.excluded_apps_edit = edit(&s.excluded_apps.join("\r\n"), hwnd, &mut y);
+            self.excluded_apps_edit = multiline(&s.excluded_apps.join("\r\n"), hwnd, &mut y);
             label("Слова-исключения (по строке):", hwnd, &mut y);
-            self.excluded_words_edit = edit(&s.excluded_words.join("\r\n"), hwnd, &mut y);
+            self.excluded_words_edit = multiline(&s.excluded_words.join("\r\n"), hwnd, &mut y);
 
             // --- словари ---
             label(
@@ -920,15 +1484,15 @@ impl DialogImpl for SettingsDialog {
                 })
                 .collect::<Vec<_>>()
                 .join("\r\n");
-            self.templates_edit = edit(&templates, hwnd, &mut y);
+            self.templates_edit = multiline(&templates, hwnd, &mut y);
 
             // --- буфер обмена ---
             label("История буфера обмена: макс. записей:", hwnd, &mut y);
             self.clipboard_max_edit = edit(&s.clipboard.max_entries.to_string(), hwnd, &mut y);
 
             // --- кнопки ---
-            let save: Vec<u16> = "Сохранить".encode_utf16().chain([0]).collect();
-            CreateWindowExW(
+            let save = wide_text("Сохранить");
+            let save_h = CreateWindowExW(
                 0,
                 button_control(),
                 save.as_ptr(),
@@ -942,8 +1506,12 @@ impl DialogImpl for SettingsDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            let cancel: Vec<u16> = "Отмена".encode_utf16().chain([0]).collect();
-            CreateWindowExW(
+            if save_h.is_null() {
+                log_failed!("Button (Сохранить)", y);
+            }
+            SendMessageW(save_h, WM_SETFONT, font as WPARAM, 1);
+            let cancel = wide_text("Отмена");
+            let cancel_h = CreateWindowExW(
                 0,
                 button_control(),
                 cancel.as_ptr(),
@@ -957,18 +1525,24 @@ impl DialogImpl for SettingsDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
+            if cancel_h.is_null() {
+                log_failed!("Button (Отмена)", y);
+            }
+            SendMessageW(cancel_h, WM_SETFONT, font as WPARAM, 1);
+            // отмеренная высота: кнопки заканчиваются на y+38, плюс запас
+            self.content_h = y + 50;
         }
     }
 
-    fn on_command(&mut self, _hwnd: HWND, cmd: i32) {
+    fn on_command(&mut self, hwnd: HWND, cmd: i32) {
         match cmd {
             Self::BTN_SAVE => {
                 self.saved = true;
-                close_active();
+                close_active(hwnd);
             }
             Self::BTN_CANCEL => {
                 self.saved = false;
-                close_active();
+                close_active(hwnd);
             }
             _ => {}
         }
@@ -1038,7 +1612,7 @@ impl ClipboardDialog {
             .map(|e| format!("{} {}", e.id, e.preview(80)))
             .collect();
         let text = shown.join("\r\n");
-        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let wide = wide_text(&text);
         unsafe { SetWindowTextW(self.list_view, wide.as_ptr()) };
     }
 
@@ -1058,7 +1632,7 @@ impl ClipboardDialog {
             })
             .collect::<Vec<_>>()
             .join("\r\n");
-        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let wide = wide_text(&text);
         unsafe { SetWindowTextW(self.templates_view, wide.as_ptr()) };
     }
 
@@ -1112,8 +1686,7 @@ impl DialogImpl for ClipboardDialog {
             let hinstance = GetModuleHandleW(std::ptr::null_mut());
             let mut y = 10;
             // поиск
-            let search_label: Vec<u16> =
-                "Поиск:".encode_utf16().chain(std::iter::once(0)).collect();
+            let search_label = wide_text("Поиск:");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -1144,10 +1717,7 @@ impl DialogImpl for ClipboardDialog {
             );
             y += 30;
             // список истории
-            let list_label: Vec<u16> = "История (строка = запись):"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let list_label = wide_text("История (строка = запись):");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -1181,7 +1751,7 @@ impl DialogImpl for ClipboardDialog {
             // кнопки
             let mut x = 10;
             let button = |text: &str, id: i32, x: &mut i32, y: i32| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     button_control(),
@@ -1207,10 +1777,7 @@ impl DialogImpl for ClipboardDialog {
             let _ = button("Вставить шаблон", Self::BTN_TEMPLATE, &mut x, y);
             y += 34;
             // шаблоны
-            let tpl_label: Vec<u16> = "Шаблоны (подстановки {date}/{time}/{datetime}):"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let tpl_label = wide_text("Шаблоны (подстановки {date}/{time}/{datetime}):");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -1363,17 +1930,6 @@ fn clear_history() {
 
 fn insert_template_by_name(name: &str) {
     with_clipboard_runtime(|r| r.insert_template_by_name(name));
-}
-
-/// Открыть окно с установленным runtime-мостом (для кнопок списка).
-pub(crate) fn clipboard_window_with_runtime(runtime: &crate::runtime::Runtime) {
-    unsafe { set_clipboard_runtime(runtime as *const _) };
-    let runner = DialogRunner::new(ClipboardDialog::new(runtime));
-    runner.run();
-    // мост снят: указатель больше не используется
-    if let Ok(mut slot) = CLIPBOARD_RUNTIME.lock() {
-        *slot = None;
-    }
 }
 
 #[cfg(test)]

@@ -28,7 +28,8 @@ use crate::core::vk_map::vks_to_word;
 #[cfg(windows)]
 use crate::win::clipboard::ClipKind;
 use crate::win::clipboard::ClipboardHistory;
-use crate::win::keyboard_hook::KeyboardHook;
+use crate::win::focus::{FocusChangeDetector, FocusContext};
+use crate::win::keyboard_hook::{KeyboardHook, WordChunk};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -41,7 +42,11 @@ pub struct RuntimePorts {
     /// Текущая раскладка активного окна (`None` — неизвестна).
     pub get_current_layout: Box<dyn Fn() -> Option<Language> + Send + Sync>,
     /// Стереть `char_count` символов Backspace и напечатать `text`.
-    pub replace_word: Box<dyn Fn(usize, &str) -> bool + Send + Sync>,
+    ///
+    /// `expected_focus` — контекст фокуса в момент триггера: перед стиранием
+    /// проверяется, что фокус/каретка не ушли (иначе Backspace стирали бы
+    /// чужой текст). `None` — проверка выключена.
+    pub replace_word: Box<dyn Fn(usize, &str, Option<FocusContext>) -> bool + Send + Sync>,
     /// Ctrl+C и чтение выделенного (`None` — выделения нет).
     pub copy_selection: Box<dyn Fn() -> Option<String> + Send + Sync>,
     /// Заменить выделение вставкой `text` (Ctrl+V).
@@ -65,8 +70,8 @@ impl RuntimePorts {
         Self {
             switch_layout: Box::new(crate::win::layout_switch::switch_layout),
             get_current_layout: Box::new(crate::win::keyboard_hook::foreground_layout),
-            replace_word: Box::new(|count, text| {
-                crate::win::send_input::replace_word(count, text, 0)
+            replace_word: Box::new(|count, text, focus| {
+                crate::win::send_input::replace_word(count, text, 0, focus)
             }),
             copy_selection: Box::new(|| crate::win::manual_ops::copy_selection(300)),
             paste_text: Box::new(|text: &str| crate::win::manual_ops::paste_text(text)),
@@ -88,7 +93,7 @@ impl RuntimePorts {
         Self {
             switch_layout: Box::new(|_| false),
             get_current_layout: Box::new(none),
-            replace_word: Box::new(|_, _| false),
+            replace_word: Box::new(|_, _, _| false),
             copy_selection: Box::new(none),
             paste_text: Box::new(|_| false),
             get_foreground_process: Box::new(none),
@@ -107,18 +112,57 @@ struct RuntimeState {
     detector: Detector,
     autoreplace: AutoReplace,
     exclusions: Exclusions,
-    offline_corrector: OfflineTypoCorrector,
-    spellchecker: Option<SpellChecker>,
+    /// `Arc`: фоновая проверка берёт снимок корректора и работает без лока
+    /// состояния (сеть/окно подтверждения могут длиться секунды).
+    offline_corrector: Arc<OfflineTypoCorrector>,
+    spellchecker: Option<Arc<SpellChecker>>,
     /// AI-корректор активного профиля (`None` — внешняя подмена в тестах).
     ai_corrector: Option<Arc<AiCorrector>>,
-    /// Последнее слово (VK) и признак «завершено пробелом».
+    /// Последнее слово (VK), посимвольный регистр и признак «завершено пробелом».
     last_word_vks: Option<Vec<u16>>,
+    last_word_uppers: Option<Vec<bool>>,
     last_word_spaced: bool,
+    /// Детектор смены фокуса/каретки: слово, набранное до клика в другое
+    /// поле, не должно заменяться в новом месте (Outlook 2016, #38).
+    focus: FocusChangeDetector,
     /// История копирований (текст и изображения).
     clipboard_history: ClipboardHistory,
     /// Окно подтверждения недоступно (порт-заглушка): правки применяются
     /// автоматически — консольный режим до этапа 5.
     ui_fallback: bool,
+}
+
+/// Отложенное действие: выполняется в фоновом потоке, колбэк хука
+/// освобождается сразу (SendInput из потока хука блокирует ввод всей
+/// системы, Python-баг #35).
+#[derive(Clone)]
+pub enum Deferred {
+    /// Медленная проверка (онлайн-спеллчек/AI/опечатки/выделение).
+    Slow(String),
+    /// Стереть `erase` символов и напечатать `text` (+ сменить раскладку).
+    Replace(ReplacePlan),
+    /// Конвертация последнего набранного слова (Pause или fallback
+    /// Shift+Pause без выделения). Контекст фокуса — момент триггера.
+    LastWord(Option<FocusContext>),
+}
+
+/// Готовый план замены: вычисляется в потоке хука (быстро, без SendInput),
+/// исполняется в фоне.
+#[derive(Clone)]
+pub struct ReplacePlan {
+    erase: usize,
+    text: String,
+    target_lang: Option<Language>,
+    expected_focus: Option<FocusContext>,
+}
+
+/// Результат обработки одного события клавиатуры.
+pub struct EventOutcome {
+    /// Проглотить событие (не отдавать приложению): пробел, запустивший
+    /// автозамену, доставляется только нашей заменой.
+    pub swallow: bool,
+    /// Хэндл фонового потока, если событие породило отложенное действие.
+    pub handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RuntimeState {
@@ -139,20 +183,21 @@ impl RuntimeState {
             settings.autoreplace_enabled,
         );
         let transport: Arc<dyn HttpTransport> = self.transport();
-        self.offline_corrector = OfflineTypoCorrector::new(
+        self.offline_corrector = Arc::new(OfflineTypoCorrector::new(
             freq,
             SpellingConfig {
                 min_word_len: settings.min_word_len,
                 ..SpellingConfig::default()
             },
-        );
+        ));
         self.spellchecker = make_spellchecker(
             &settings.spellcheck.service,
             &settings.spellcheck.languagetool_url,
             settings.spellcheck.languagetool_disable_style,
             transport,
         )
-        .ok();
+        .ok()
+        .map(Arc::new);
         self.ai_corrector = settings.ai.active().map(|profile_settings| {
             Arc::new(AiCorrector::new(
                 AiProfile::from_settings(profile_settings),
@@ -175,80 +220,142 @@ impl RuntimeState {
     /// Последнее набранное слово как текст (fallback AI-проверки).
     fn last_word_text(&self, ports: &RuntimePorts) -> Option<String> {
         let vks = self.last_word_vks.as_deref()?;
+        let uppers = self.last_word_uppers.as_deref();
         let lang = (ports.get_current_layout)()?;
-        let word = vks_to_word(vks, lang, None);
+        let word = vks_to_word(vks, lang, uppers);
         (!word.is_empty()).then_some(word)
     }
 
     /// Обработать событие клавиатуры (вызывается из колбэка хука).
+    ///
+    /// Возврат: проглотить ли событие (пробел, запустивший автозамену,
+    /// не доходит до приложения — нет гонки «исходный пробел vs Backspace»,
+    /// Python-баг #24) и отложенное действие для фонового потока.
+    ///
+    /// `word` — слово по разделителю (VK + регистр); `focus_ctx` — контекст
+    /// фокуса на keydown (`None` на keyup): смена поля/прыжок каретки
+    /// сбрасывает «последнее слово» — Pause не должен стирать слово,
+    /// набранное в другом месте (Outlook 2016, #38).
     fn handle_event(
         &mut self,
         ports: &RuntimePorts,
         kind: EventKind,
         vk: u16,
         injected: bool,
-        word_vks: Option<&[u16]>,
-    ) {
+        word: Option<&WordChunk>,
+        focus_ctx: Option<FocusContext>,
+    ) -> (bool, Option<Deferred>) {
         if injected {
-            return;
+            return (false, None);
+        }
+        // keydown — «живой ввод»: смена фокуса/каретки между нажатиями
+        // сбрасывает последнее слово (набранное до клика)
+        if kind == EventKind::Down && self.focus.note(focus_ctx) {
+            self.last_word_vks = None;
+            self.last_word_uppers = None;
+            self.last_word_spaced = false;
         }
         // в приложениях-исключениях никаких вмешательств: события идут в
         // матчер (состояние не ломаем), но действия подавляем
         let app_excluded = self.app_excluded(ports);
         // слово завершилось: запомнить ДО хоткеев — Pause несёт свежее слово
         if kind == EventKind::Down {
-            if let Some(vks) = word_vks {
-                if !vks.is_empty() {
-                    self.last_word_vks = Some(vks.to_vec());
+            if let Some(chunk) = word {
+                if !chunk.is_empty() {
+                    self.last_word_vks = Some(chunk.vks.clone());
+                    self.last_word_uppers = Some(chunk.uppers.clone());
                     self.last_word_spaced = vk == VK_SPACE;
                 }
             }
         }
 
+        let mut swallow = false;
+        let mut deferred: Option<Deferred> = None;
         if self.settings.autoreplace_enabled
             && !app_excluded
             && kind == EventKind::Down
             && vk == VK_SPACE
         {
-            if let Some(vks) = word_vks {
-                if !vks.is_empty() {
-                    self.autoreplace_word(ports, vks);
+            if let Some(chunk) = word {
+                if !chunk.is_empty() {
+                    // решение — здесь (быстро), замена — в фоне; пробел
+                    // проглатывается, замена печатает свой пробел
+                    if let Some(plan) = self.autoreplace_plan(ports, chunk, focus_ctx) {
+                        deferred = Some(Deferred::Replace(plan));
+                        swallow = true;
+                    }
                 }
             }
         }
 
         if let Some(action) = self.matcher.on_key(kind, vk) {
             if !app_excluded {
-                self.fire_action(ports, &action);
+                if deferred.is_some() {
+                    // замена по пробелу уже запланирована: хоткей на тот же
+                    // event игнорируем (конфликт спеков, берём замену)
+                } else {
+                    match self.deferred_for_action(&action, focus_ctx) {
+                        Some(d) => deferred = Some(d),
+                        // быстрые действия (toggle/раскладка/шаблоны) —
+                        // синхронно: это микросекунды, не SendInput
+                        None => self.fire_action(ports, &action),
+                    }
+                }
             }
+        }
+        (swallow, deferred)
+    }
+
+    /// Отложенное действие для имени из матчера/меню.
+    ///
+    /// Медленные проверки и конвертация выделения (Ctrl+C + опрос буфера,
+    /// сотни миллисекунд) всегда уходят в фон; Pause-конвертация тоже —
+    /// она печатает через SendInput, а тот запрещён в колбэке хука (#35).
+    fn deferred_for_action(
+        &self,
+        action: &str,
+        focus_ctx: Option<FocusContext>,
+    ) -> Option<Deferred> {
+        if is_deferred_action(action) {
+            return Some(Deferred::Slow(action.to_string()));
+        }
+        match action {
+            "convert_last_word" => Some(Deferred::LastWord(focus_ctx)),
+            // быстрые действия (toggle/switch_layout/шаблоны) остаются
+            // синхронными — вызывающий код исполняет их сам
+            _ => None,
         }
     }
 
-    fn autoreplace_word(&mut self, ports: &RuntimePorts, vks: &[u16]) {
-        let Some(lang) = (ports.get_current_layout)() else {
-            return;
-        };
-        let result = self.autoreplace.evaluate(vks, lang, None);
+    /// Решение автозамены по набранному слову: план замены без исполнения.
+    ///
+    /// Пробел-инициатор проглатывается, поэтому стирается ровно слово
+    /// (без пробела), а замена печатается с завершающим пробелом —
+    /// гонки «исходный пробел vs Backspace» нет в принципе (#24).
+    fn autoreplace_plan(
+        &mut self,
+        ports: &RuntimePorts,
+        chunk: &WordChunk,
+        focus_ctx: Option<FocusContext>,
+    ) -> Option<ReplacePlan> {
+        let lang = (ports.get_current_layout)()?;
+        let result = self
+            .autoreplace
+            .evaluate(&chunk.vks, lang, Some(&chunk.uppers));
         if result.action == Action::None {
-            return;
+            return None;
         }
-        let Some(replacement) = result.replacement else {
-            return;
+        let replacement = result.replacement?;
+        let target_lang = match result.action {
+            Action::Convert => result.target_lang,
+            _ => None,
         };
-        // стереть слово и завершивший его пробел, напечатать замену и пробел
-        let ok = (ports.replace_word)(result.typed.chars().count() + 1, &format!("{replacement} "));
-        if !ok {
-            eprintln!(
-                "pswitcher: автозамена отменена пользователем ({} символов)",
-                result.typed.chars().count()
-            );
-            return;
-        }
-        if result.action == Action::Convert {
-            if let Some(target) = result.target_lang {
-                (ports.switch_layout)(target);
-            }
-        }
+        Some(ReplacePlan {
+            erase: result.typed.chars().count(),
+            text: format!("{replacement} "),
+            target_lang,
+            expected_focus: focus_ctx,
+        })
     }
 
     fn fire_action(&mut self, ports: &RuntimePorts, action: &str) {
@@ -259,12 +366,10 @@ impl RuntimeState {
         }
         match action {
             "toggle_autoreplace" => self.toggle_autoreplace(),
-            "convert_last_word" => self.convert_last_word(ports),
-            "convert_selection" => self.convert_selection(ports),
             "switch_layout" => self.switch_layout(ports),
-            "check_spelling" => self.check_spelling_online(ports),
-            "ai_correct" => self.ai_correct(ports),
-            "check_typos" => self.check_typos_offline(ports),
+            // convert_last_word / convert_selection и медленные проверки —
+            // отложенные действия: выполняются в фоне (Deferred), сюда
+            // не доходят — SendInput и Ctrl+C запрещены в колбэке хука
             other => logging::global().warn(&format!("неизвестное действие хоткея: {other}")),
         }
     }
@@ -296,177 +401,12 @@ impl RuntimeState {
         logging::global().info(&format!("автопереключение {state}"));
     }
 
-    /// Pause: конвертировать последнее слово в другой раскладке.
-    fn convert_last_word(&mut self, ports: &RuntimePorts) {
-        let Some(vks) = self.last_word_vks.clone() else {
-            return;
-        };
-        let Some(lang) = (ports.get_current_layout)() else {
-            return;
-        };
-        let word = vks_to_word(&vks, lang, None);
-        if word.is_empty() {
-            return;
-        }
-        let converted =
-            crate::core::case::apply_case_from_source(&word, &layout_convert_auto(&word));
-        if converted == word {
-            return;
-        }
-        let spaced = self.last_word_spaced;
-        if spaced {
-            // стереть слово и пробел, напечатать замену и пробел
-            (ports.replace_word)(word.chars().count() + 1, &format!("{converted} "));
-        } else {
-            (ports.replace_word)(word.chars().count(), &converted);
-        }
-        self.last_word_vks = None;
-    }
-
-    /// Shift+Pause: конвертировать выделение (повтор — вернуть обратно).
-    fn convert_selection(&mut self, ports: &RuntimePorts) {
-        let Some(text) = (ports.copy_selection)() else {
-            self.toggler.reset();
-            return;
-        };
-        if text.is_empty() {
-            self.toggler.reset();
-            return;
-        }
-        let converted = self.toggler.convert(&text, &layout_convert_auto(&text));
-        if converted == text {
-            return;
-        }
-        (ports.paste_text)(&converted);
-    }
-
     /// Правый Ctrl: EN ↔ RU.
     fn switch_layout(&mut self, ports: &RuntimePorts) {
         let Some(current) = (ports.get_current_layout)() else {
             return;
         };
         (ports.switch_layout)(current.other());
-    }
-
-    /// Ctrl+Alt+L: онлайн-проверка выделенного текста.
-    ///
-    /// Правки проходят окно подтверждения (этап 5): «исходный ↔
-    /// исправленный», галочка на каждую. Вне UI (порт-заглушка) —
-    /// применяется первая подсказка автоматически, как до этапа 5.
-    fn check_spelling_online(&mut self, ports: &RuntimePorts) {
-        let Some(checker) = &self.spellchecker else {
-            logging::global().warn("сервис онлайн-проверки не настроен");
-            return;
-        };
-        let Some(text) = (ports.copy_selection)() else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        let lang = self.spell_language(&text);
-        match checker.check(&text, lang) {
-            Ok(result) => {
-                let corrected = result.corrected_text();
-                if corrected == text {
-                    return;
-                }
-                if let Some(applied) = self.confirm(ports, &text, &corrected) {
-                    (ports.paste_text)(&applied);
-                }
-            }
-            Err(err) => logging::global().warn(&format!("онлайн-проверка не удалась: {err}")),
-        }
-    }
-
-    /// Окно подтверждения правок `original → corrected`.
-    ///
-    /// `None` — отменено или UI недоступен и правки не применяются; текст
-    /// отдаётся как есть, если правок нет.
-    fn confirm(&self, ports: &RuntimePorts, original: &str, corrected: &str) -> Option<String> {
-        if original == corrected {
-            return None;
-        }
-        let edits = crate::core::textops::compute_edits(original, corrected);
-        let warning = edits.len() >= self.settings.ai.max_edits_warning;
-        let confirmed = (ports.confirm_edits)(original, &edits, warning);
-        match confirmed {
-            Some(text) => (text != original).then_some(text),
-            // порт-заглушка (вне Windows): применить всё — консольный режим
-            None if self.ui_fallback => Some(corrected.to_string()),
-            None => None,
-        }
-    }
-
-    /// Язык проверки: из настроек или по буквам.
-    fn spell_language(&self, text: &str) -> Language {
-        match self.settings.spellcheck.language.as_str() {
-            "ru" => Language::Ru,
-            "en" => Language::En,
-            _ => detect_language(text, Language::En),
-        }
-    }
-
-    /// Ctrl+Shift+F: AI-коррекция выделенного (или последнего слова).
-    ///
-    /// Жёсткий промпт допускает только орфографию/пунктуацию/явную
-    /// грамматику; правки проходят окно подтверждения (этап 5).
-    fn ai_correct(&mut self, ports: &RuntimePorts) {
-        let Some(corrector) = self.ai_corrector.clone() else {
-            logging::global().warn("AI не настроен");
-            return;
-        };
-        let text = match (ports.copy_selection)() {
-            Some(text) if !text.trim().is_empty() => text,
-            _ => match self.last_word_text(ports) {
-                Some(word) => word,
-                None => {
-                    logging::global().warn("ai_correct: текста нет");
-                    return;
-                }
-            },
-        };
-        // Запрос к модели может занять секунды: не держим лок состояния
-        // дольше необходимого — отпускаем его на время ask.
-        match corrector.check(&text, &self.settings.spellcheck.language) {
-            Ok(correction) => {
-                if correction.corrected == text {
-                    return;
-                }
-                if correction.too_many_edits {
-                    logging::global().warn(&format!(
-                        "AI: слишком много правок ({})",
-                        correction.edits().len()
-                    ));
-                }
-                if let Some(applied) = self.confirm(ports, &text, &correction.corrected) {
-                    (ports.paste_text)(&applied);
-                }
-            }
-            Err(err) => logging::global().warn(&format!("AI-коррекция не удалась: {err}")),
-        }
-    }
-
-    /// Офлайн-проверка выделенного текста по словарю (без интернета).
-    ///
-    /// Правки проходят окно подтверждения (этап 5); без UI — лучший
-    /// кандидат каждого слова, как до этапа 5.
-    fn check_typos_offline(&mut self, ports: &RuntimePorts) {
-        let Some(text) = (ports.copy_selection)() else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        let lang = detect_language(&text, Language::En);
-        let edits = self.offline_corrector.check_text(&text, lang);
-        if edits.is_empty() {
-            return;
-        }
-        let corrected = self.offline_corrector.apply_text(&text, &edits);
-        if let Some(applied) = self.confirm(ports, &text, &corrected) {
-            (ports.paste_text)(&applied);
-        }
     }
 
     /// Вставить шаблон по имени (хоткей или окно буфера обмена).
@@ -490,6 +430,322 @@ impl RuntimeState {
     }
 }
 
+// --- фоновые действия (задачи 30, 33) ---
+//
+// Медленные проверки (онлайн/AI/опечатки), конвертация выделения (Ctrl+C +
+// опрос буфера — сотни миллисекунд) и любая замена (SendInput) выполняются
+// в фоновом потоке: колбэк хука обязан завершиться быстро
+// (LowLevelHooksTimeout), иначе Windows перестаёт звать хук и может
+// молча снять его; SendInput из потока хука, кроме того, блокирует ввод
+// всей системы на время прохождения инжектированных событий через цепочку
+// хуков (Python-баг #35).
+
+/// Действия, выполняемые в фоновом потоке (без лока состояния).
+fn is_deferred_action(action: &str) -> bool {
+    matches!(
+        action,
+        "check_spelling" | "ai_correct" | "check_typos" | "convert_selection"
+    )
+}
+
+/// Стереть слово по плану и переключить раскладку (фоновое исполнение).
+fn execute_replace(ports: &RuntimePorts, plan: ReplacePlan) {
+    if !(ports.replace_word)(plan.erase, &plan.text, plan.expected_focus) {
+        logging::global().debug(&format!(
+            "замена отменена (живой ввод или смена фокуса), символов: {}",
+            plan.erase
+        ));
+        return;
+    }
+    if let Some(target) = plan.target_lang {
+        (ports.switch_layout)(target);
+    }
+}
+
+/// План конвертации последнего набранного слова (Pause / fallback Shift+Pause).
+///
+/// Регистр набранного слова переносится на замену («ПРИВЕТ» остаётся
+/// «ПРИВЕТ», Python-баг #42). Для слова, завершённого пробелом, стирается
+/// и пробел; для Pause после клика в другое поле план не строится —
+/// устаревшее слово уже сброшено сменой фокуса (#38).
+fn last_word_plan(
+    state: &RuntimeState,
+    ports: &RuntimePorts,
+    expected_focus: Option<FocusContext>,
+) -> Option<ReplacePlan> {
+    let vks = state.last_word_vks.as_ref()?;
+    let uppers = state.last_word_uppers.as_deref().unwrap_or(&[]);
+    let lang = (ports.get_current_layout)()?;
+    let word = vks_to_word(vks, lang, Some(uppers));
+    if word.is_empty() {
+        return None;
+    }
+    let converted = crate::core::case::apply_case_from_source(&word, &layout_convert_auto(&word));
+    if converted == word {
+        return None;
+    }
+    let (erase, text) = if state.last_word_spaced {
+        (word.chars().count() + 1, format!("{converted} "))
+    } else {
+        (word.chars().count(), converted)
+    };
+    Some(ReplacePlan {
+        erase,
+        text,
+        target_lang: None,
+        expected_focus,
+    })
+}
+
+/// Shift+Pause в фоне: конвертировать выделение (повтор — вернуть обратно).
+///
+/// Выделения нет — конвертируется последнее набранное слово (как Pause):
+/// буфер после Ctrl+C пуст, слово точно только что набрано. Решение
+/// тогглера — под коротким локом состояния; конвертация и вставка — без
+/// лока (вставка занимает сотни миллисекунд).
+fn convert_selection_bg(state: &Arc<Mutex<RuntimeState>>, ports: &RuntimePorts) {
+    let text = match (ports.copy_selection)() {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            logging::global().debug("выделения нет — конвертация последнего слова");
+            let plan = state
+                .lock()
+                .ok()
+                .and_then(|s| last_word_plan(&s, ports, None));
+            if let Some(plan) = plan {
+                execute_replace(ports, plan);
+            }
+            return;
+        }
+    };
+    let base = layout_convert_auto(&text);
+    let converted = match state.lock() {
+        Ok(mut s) => s.toggler.convert(&text, &base),
+        Err(_) => return,
+    };
+    if converted == text {
+        return;
+    }
+    (ports.paste_text)(&converted);
+}
+
+/// Снимок состояния для фоновой проверки: берётся под коротким локом,
+/// дальше проверка идёт без лока (сеть, окно подтверждения, вставка).
+struct CheckContext {
+    settings: Settings,
+    spellchecker: Option<Arc<SpellChecker>>,
+    ai_corrector: Option<Arc<AiCorrector>>,
+    offline_corrector: Arc<OfflineTypoCorrector>,
+    /// Последнее слово (fallback AI-проверки без выделения).
+    last_word: Option<String>,
+    /// Порт-заглушка подтверждения (вне UI): применять правки автоматически.
+    ui_fallback: bool,
+}
+
+impl CheckContext {
+    fn snapshot(state: &Arc<Mutex<RuntimeState>>, ports: &RuntimePorts) -> Option<Self> {
+        let s = state.lock().ok()?;
+        Some(Self {
+            settings: s.settings.clone(),
+            spellchecker: s.spellchecker.clone(),
+            ai_corrector: s.ai_corrector.clone(),
+            offline_corrector: Arc::clone(&s.offline_corrector),
+            last_word: s.last_word_text(ports),
+            ui_fallback: s.ui_fallback,
+        })
+    }
+}
+
+/// Язык проверки: из настроек или по буквам.
+fn spell_language(settings: &Settings, text: &str) -> Language {
+    match settings.spellcheck.language.as_str() {
+        "ru" => Language::Ru,
+        "en" => Language::En,
+        _ => detect_language(text, Language::En),
+    }
+}
+
+/// Окно подтверждения правок `original -> corrected` для фоновой проверки.
+///
+/// `None` — отменено или UI недоступен и правки не применяются.
+fn confirm_from_ctx(
+    ports: &RuntimePorts,
+    ctx: &CheckContext,
+    original: &str,
+    corrected: &str,
+) -> Option<String> {
+    if original == corrected {
+        return None;
+    }
+    let edits = crate::core::textops::compute_edits(original, corrected);
+    let warning = edits.len() >= ctx.settings.ai.max_edits_warning;
+    let confirmed = (ports.confirm_edits)(original, &edits, warning);
+    match confirmed {
+        Some(text) => (text != original).then_some(text),
+        // порт-заглушка (вне Windows): применить всё — консольный режим
+        None if ctx.ui_fallback => Some(corrected.to_string()),
+        None => None,
+    }
+}
+
+/// Выполнить отложенное действие в фоне (без лока состояния).
+fn run_deferred_action(
+    state: &Arc<Mutex<RuntimeState>>,
+    ports: &Arc<RuntimePorts>,
+    deferred: Deferred,
+) {
+    match deferred {
+        Deferred::Replace(plan) => execute_replace(ports, plan),
+        Deferred::LastWord(focus) => {
+            // слово «сгорает» при конвертации: повторное Pause не должно
+            // перекладывать его снова (как и раньше — last_word очищался)
+            let plan = state.lock().ok().and_then(|mut s| {
+                let plan = last_word_plan(&s, ports, focus);
+                if plan.is_some() {
+                    s.last_word_vks = None;
+                    s.last_word_uppers = None;
+                    s.last_word_spaced = false;
+                }
+                plan
+            });
+            if let Some(plan) = plan {
+                execute_replace(ports, plan);
+            }
+        }
+        Deferred::Slow(action) => {
+            let Some(ctx) = CheckContext::snapshot(state, ports) else {
+                return;
+            };
+            match action.as_str() {
+                "check_spelling" => check_spelling_bg(&ctx, ports),
+                "ai_correct" => ai_correct_bg(&ctx, ports),
+                "check_typos" => check_typos_bg(&ctx, ports),
+                "convert_selection" => convert_selection_bg(state, ports),
+                other => logging::global().warn(&format!("неизвестное фоновое действие: {other}")),
+            }
+        }
+    }
+}
+
+/// Запустить отложенное действие в фоновом потоке.
+///
+/// Возврат `None` — поток не создался (действие выполнено синхронно как
+/// запасной путь, чтобы не терять его).
+fn spawn_deferred(
+    state: &Arc<Mutex<RuntimeState>>,
+    ports: &Arc<RuntimePorts>,
+    deferred: Deferred,
+) -> Option<std::thread::JoinHandle<()>> {
+    let bg_state = Arc::clone(state);
+    let bg_ports = Arc::clone(ports);
+    let bg_deferred = deferred.clone();
+    match std::thread::Builder::new()
+        .name("pswitch-check".into())
+        .spawn(move || run_deferred_action(&bg_state, &bg_ports, bg_deferred))
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            logging::global().warn(&format!(
+                "фон действия не создан: {err}; выполняю синхронно"
+            ));
+            run_deferred_action(state, ports, deferred);
+            None
+        }
+    }
+}
+
+/// Ctrl+Alt+L: онлайн-проверка выделенного текста.
+///
+/// Правки проходят окно подтверждения (этап 5): «исходный — исправленный»,
+/// галочка на каждую. Вне UI (порт-заглушка) — применяется первая подсказка
+/// автоматически, как до этапа 5.
+fn check_spelling_bg(ctx: &CheckContext, ports: &RuntimePorts) {
+    let Some(checker) = &ctx.spellchecker else {
+        logging::global().warn("сервис онлайн-проверки не настроен");
+        return;
+    };
+    let Some(text) = (ports.copy_selection)() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let lang = spell_language(&ctx.settings, &text);
+    match checker.check(&text, lang) {
+        Ok(result) => {
+            let corrected = result.corrected_text();
+            if corrected == text {
+                return;
+            }
+            if let Some(applied) = confirm_from_ctx(ports, ctx, &text, &corrected) {
+                (ports.paste_text)(&applied);
+            }
+        }
+        Err(err) => logging::global().warn(&format!("онлайн-проверка не удалась: {err}")),
+    }
+}
+
+/// Ctrl+Shift+F: AI-коррекция выделенного (или последнего слова).
+///
+/// Жёсткий промпт допускает только орфографию/пунктуацию/явную грамматику;
+/// правки проходят окно подтверждения (этап 5). Запрос к модели может занять
+/// секунды — идёт в фоновом потоке, лок состояния не держится.
+fn ai_correct_bg(ctx: &CheckContext, ports: &RuntimePorts) {
+    let Some(corrector) = ctx.ai_corrector.clone() else {
+        logging::global().warn("AI не настроен");
+        return;
+    };
+    let text = match (ports.copy_selection)() {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => match ctx.last_word.clone() {
+            Some(word) => word,
+            None => {
+                logging::global().warn("ai_correct: текста нет");
+                return;
+            }
+        },
+    };
+    match corrector.check(&text, &ctx.settings.spellcheck.language) {
+        Ok(correction) => {
+            if correction.corrected == text {
+                return;
+            }
+            if correction.too_many_edits {
+                logging::global().warn(&format!(
+                    "AI: слишком много правок ({})",
+                    correction.edits().len()
+                ));
+            }
+            if let Some(applied) = confirm_from_ctx(ports, ctx, &text, &correction.corrected) {
+                (ports.paste_text)(&applied);
+            }
+        }
+        Err(err) => logging::global().warn(&format!("AI-коррекция не удалась: {err}")),
+    }
+}
+
+/// Офлайн-проверка выделенного текста по словарю (без интернета).
+///
+/// Правки проходят окно подтверждения (этап 5); без UI — лучший кандидат
+/// каждого слова, как до этапа 5.
+fn check_typos_bg(ctx: &CheckContext, ports: &RuntimePorts) {
+    let Some(text) = (ports.copy_selection)() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let lang = detect_language(&text, Language::En);
+    let edits = ctx.offline_corrector.check_text(&text, lang);
+    if edits.is_empty() {
+        return;
+    }
+    let corrected = ctx.offline_corrector.apply_text(&text, &edits);
+    if let Some(applied) = confirm_from_ctx(ports, ctx, &text, &corrected) {
+        (ports.paste_text)(&applied);
+    }
+}
+
 static UI_FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Включить авто-применение правок без окна подтверждения (консоль).
@@ -505,7 +761,10 @@ pub struct Runtime {
     state: Arc<Mutex<RuntimeState>>,
     ports: Arc<RuntimePorts>,
     settings_path: Option<PathBuf>,
-    hook: Option<KeyboardHook>,
+    /// Хук за мьютексом: [`Runtime::stop`] работает по `&self` — на выходе
+    /// не нужно вытаскивать владение из `Arc` (поток опроса и окна-диалоги
+    /// держат свои клоны Arc до самого конца процесса).
+    hook: std::sync::Mutex<Option<KeyboardHook>>,
 }
 
 impl Runtime {
@@ -526,14 +785,16 @@ impl Runtime {
                 settings.autoreplace_enabled,
             ),
             exclusions: Exclusions::default(),
-            offline_corrector: OfflineTypoCorrector::new(
+            offline_corrector: Arc::new(OfflineTypoCorrector::new(
                 FrequencyTables::new(),
                 SpellingConfig::default(),
-            ),
+            )),
             spellchecker: None,
             ai_corrector: None,
             last_word_vks: None,
+            last_word_uppers: None,
             last_word_spaced: false,
+            focus: FocusChangeDetector::default(),
             clipboard_history: ClipboardHistory::with_max_entries(50),
             ui_fallback,
         };
@@ -542,7 +803,7 @@ impl Runtime {
             state: Arc::new(Mutex::new(state)),
             ports: Arc::new(ports),
             settings_path,
-            hook: None,
+            hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -608,8 +869,9 @@ impl Runtime {
     pub fn last_word(&self) -> Option<String> {
         let state = self.state.lock().ok()?;
         let vks = state.last_word_vks.as_deref()?;
+        let uppers = state.last_word_uppers.as_deref();
         let lang = (self.ports.get_current_layout)()?;
-        let word = vks_to_word(vks, lang, None);
+        let word = vks_to_word(vks, lang, uppers);
         (!word.is_empty()).then_some(word)
     }
 
@@ -748,18 +1010,47 @@ impl Runtime {
     }
 
     /// Обработать событие клавиатуры вручную (тесты и диагностика).
-    pub fn handle_event(&self, kind: EventKind, vk: u16, injected: bool, word_vks: Option<&[u16]>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.handle_event(&self.ports, kind, vk, injected, word_vks);
-        }
+    ///
+    /// Отложенные действия запускаются здесь же в фоновом потоке: тесты
+    /// могут дождаться их через `join` возвращённого хэндла. `swallow` —
+    /// проглотить ли событие (пробел, запустивший автозамену).
+    pub fn handle_event(
+        &self,
+        kind: EventKind,
+        vk: u16,
+        injected: bool,
+        word: Option<&WordChunk>,
+        focus_ctx: Option<FocusContext>,
+    ) -> EventOutcome {
+        let (swallow, deferred) = self
+            .state
+            .lock()
+            .ok()
+            .map(|mut s| s.handle_event(&self.ports, kind, vk, injected, word, focus_ctx))
+            .unwrap_or((false, None));
+        let handle = deferred.and_then(|d| spawn_deferred(&self.state, &self.ports, d));
+        EventOutcome { swallow, handle }
     }
 
     /// Выполнить действие по имени (меню трея; хоткеи идут через
     /// `handle_event` → тот же путь).
-    pub fn fire_action(&self, action: &str) {
+    ///
+    /// Отложенные действия (конвертация слова/выделения, проверки)
+    /// выполняются в фоновом потоке: возвращается `Some(JoinHandle)`.
+    /// Быстрые (toggle, смена раскладки, шаблоны) — синхронно, `None`.
+    pub fn fire_action(&self, action: &str) -> Option<std::thread::JoinHandle<()>> {
+        let deferred = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|s| s.deferred_for_action(action, None));
+        if let Some(d) = deferred {
+            return spawn_deferred(&self.state, &self.ports, d);
+        }
         if let Ok(mut state) = self.state.lock() {
             state.fire_action(&self.ports, action);
         }
+        None
     }
 
     // --- запуск хука ---
@@ -774,14 +1065,36 @@ impl Runtime {
             use crate::win::keyboard_hook::KeyEvent;
             let state = Arc::clone(&self.state);
             let ports = Arc::clone(&self.ports);
-            let mut hook =
-                KeyboardHook::new().on_event(move |event: &KeyEvent, word_vks: Option<&[u16]>| {
-                    if let Ok(mut state) = state.lock() {
-                        state.handle_event(&ports, event.kind, event.vk, event.injected, word_vks);
+            let mut hook = KeyboardHook::new().on_event(
+                move |event: &KeyEvent, word: Option<&WordChunk>, focus: Option<FocusContext>| {
+                    // решение — под коротким локом; замены/проверки уходят
+                    // в фоновый поток: колбэк хука обязан завершиться быстро
+                    // (LowLevelHooksTimeout, SendInput из хука блокирует
+                    // ввод всей системы — задачи 30, 33)
+                    let (swallow, deferred) = state
+                        .lock()
+                        .ok()
+                        .map(|mut s| {
+                            s.handle_event(
+                                &ports,
+                                event.kind,
+                                event.vk,
+                                event.injected,
+                                word,
+                                focus,
+                            )
+                        })
+                        .unwrap_or((false, None));
+                    if let Some(d) = deferred {
+                        spawn_deferred(&state, &ports, d);
                     }
-                });
+                    swallow
+                },
+            );
             hook.start()?;
-            self.hook = Some(hook);
+            if let Ok(mut hook_slot) = self.hook.lock() {
+                *hook_slot = Some(hook);
+            }
             Ok(())
         }
         #[cfg(not(windows))]
@@ -793,14 +1106,22 @@ impl Runtime {
         }
     }
 
-    /// Остановить хук.
-    pub fn stop(&mut self) {
-        self.hook = None; // Drop хука корректно снимает его
+    /// Остановить хук (безопасно вызывать и без запуска). Работает по `&self`:
+    /// `Arc<Runtime>` может одновременно держать окно буфера обмена, и
+    /// вытаскивать владение на выходе (try_unwrap) нельзя.
+    pub fn stop(&self) {
+        if let Ok(mut hook_slot) = self.hook.lock() {
+            // Drop KeyboardHook корректно снимает низкоуровневый хук
+            *hook_slot = None;
+        }
     }
 
     /// Хук запущен?
     pub fn is_running(&self) -> bool {
-        self.hook.as_ref().is_some_and(|h| h.is_running())
+        self.hook
+            .lock()
+            .map(|h| h.as_ref().is_some_and(|hook| hook.is_running()))
+            .unwrap_or(false)
     }
 }
 

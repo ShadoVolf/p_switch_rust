@@ -11,10 +11,13 @@
 
 pub mod clipboard;
 #[cfg(windows)]
+pub mod console;
+#[cfg(windows)]
 pub mod dialogs;
 pub mod dpapi;
 #[cfg(windows)]
 pub mod ffi;
+pub mod focus;
 pub mod http;
 pub mod keyboard_hook;
 pub mod layout_switch;

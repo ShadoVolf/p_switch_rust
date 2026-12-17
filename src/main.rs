@@ -1,6 +1,15 @@
 //! `pswitch` — диагностический CLI ядра pswitcher: раскладка, детектор,
 //! текстовые операции. Работает на любой платформе.
 
+// В release-сборке на Windows — GUI-подсистема: никакого консольного окна при
+// старте exe (раньше оно появлялось рядом с треем, т.к. бинарник был консольным,
+// а запуск без аргументов стал открывать GUI). CLI-команды не теряют вывод:
+// console::init_console прицепляется к консоли родительского терминала
+// (AttachConsole), а в GUI-режиме отсутствующие std-хэндлы подменяются на NUL,
+// чтобы журнал/обработчики ошибок не паниковали на печати. В debug-сборке
+// консольная подсистема сохраняется — диагностика разработчика как раньше.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use pswitcher::core::detector::{Decision, Detector, DetectorConfig};
 use pswitcher::core::layout::{Language, convert};
 use pswitcher::core::textops::{
@@ -10,6 +19,11 @@ use pswitcher::core::textops::{
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // До любой печати: GUI-запуск — тишина (std → NUL), CLI-запуск — вывод
+    // в терминал (attach к консоли родителя). Безопасность потоков печати:
+    // Rust лениво кэширует хэндл при первом println!/eprintln!.
+    #[cfg(windows)]
+    pswitcher::win::console::init_console(&args);
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(err) => {
@@ -123,7 +137,7 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
         Decision::Keep => println!("keep: {word}"),
         Decision::Convert => {
             let converted = convert(&word, current, current.other());
-            println!("convert: {word} → {converted}");
+            println!("convert: {word} -> {converted}");
         }
     }
     Ok(())
@@ -159,7 +173,7 @@ fn cmd_translit(args: &[String]) -> Result<(), String> {
 
 fn cmd_diff(args: &[String]) -> Result<(), String> {
     let Some(original) = args.first() else {
-        return Err("укажите ОРИГИНАЛ и ИСПРАВЛЕННЫЙ (каждый — в кавычках)".into());
+        return Err("укажите ОРИГИНАЛ и ИСПРАВЛЕННЫЙ (каждый - в кавычках)".into());
     };
     let corrected = args[1..].join(" ");
     if corrected.is_empty() {
@@ -172,7 +186,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     }
     for (i, edit) in edits.iter().enumerate() {
         println!(
-            "{}. [{}..{}] {:?} → {:?}",
+            "{}. [{}..{}] {:?} -> {:?}",
             i + 1,
             edit.start,
             edit.end,
@@ -202,6 +216,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     {
         use std::sync::Arc;
 
+        // журнал дублируется в файл (%APPDATA%\P_Switcher\pswitch.log):
+        // в GUI-режиме stderr — NUL, без файла падения/отмены замен и
+        // проблемы окон не диагностировать (содержимое текстов не пишется)
+        let mut log_path = pswitcher::core::settings::default_settings_path();
+        log_path.set_file_name("pswitch.log");
+        if let Err(err) = pswitcher::core::logging::global().to_file(&log_path) {
+            eprintln!("pswitcher: файл журнала недоступен: {err}");
+        }
+
         let no_ui = args.iter().any(|a| a == "--no-ui");
         let settings_path = if args.iter().any(|a| a == "--default-settings") {
             None // не сохранять ничего на диск
@@ -219,7 +242,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         );
         runtime.start().map_err(|e| e.to_string())?;
         if no_ui {
-            println!("pswitch: запущено (Ctrl+C — выход, без UI)");
+            println!("pswitch: запущено (Ctrl+C - выход, без UI)");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
@@ -227,23 +250,31 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         // UI (этап 5): трей + опрос буфера обмена; правки — через окно
         // подтверждения, авто-применение выключаем
         pswitcher::runtime::set_ui_fallback(false);
-        println!("pswitch: запущено (трей; «Выход» в меню — остановка)");
+        println!("pswitch: запущено (трей; пункт \"Выход\" в меню - остановка)");
 
-        // Runtime за Arc: поток опроса буфера обращается к нему параллельно
-        // циклу трея; трей крутится в главном потоке.
+        // Трей за Arc: поток опроса буфера обращается к нему параллельно
+        // циклу трея; трей крутится в главном потоке. Поток опроса держит
+        // только Weak: главный Arc освобождается на выходе без try_unwrap
+        // (раньше try_unwrap падал: поток опроса держал свою Arc вечно).
         let runtime = Arc::new(runtime);
 
         // --- опрос буфера обмена (история копирований) ---
         {
-            let runtime = Arc::clone(&runtime);
+            let runtime = Arc::downgrade(&runtime);
             std::thread::Builder::new()
                 .name("pswitch-clipboard-poll".into())
                 .spawn(move || {
                     loop {
+                        // Weak: когда главный Arc освобождён (выход), поток
+                        // завершается сам и не держит Runtime
+                        let Some(runtime) = runtime.upgrade() else {
+                            break;
+                        };
                         let ms = runtime.settings().clipboard.poll_interval_ms;
                         if runtime.settings().clipboard.history_enabled {
                             runtime.record_clipboard();
                         }
+                        drop(runtime);
                         std::thread::sleep(std::time::Duration::from_millis(u64::from(
                             ms.max(250),
                         )));
@@ -277,10 +308,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         };
         let _quit = pswitcher::win::tray::Tray::run(sources, 700);
 
-        // аккуратная остановка: остановить опрос (поток завершится сам,
-        // это демон-опрос), снять хук
-        let runtime = Arc::try_unwrap(runtime).ok();
-        let mut runtime = runtime.expect("runtime освободился после трея");
+        // аккуратная остановка: снять хук и отпустить значок; фоновые потоки
+        // (опрос буфера, отложенные проверки) завершаются сами при выходе
+        // процесса — Runtime::stop больше не требует владения (задача 30)
         runtime.stop();
         println!("pswitch: остановлено");
         Ok(())
@@ -289,7 +319,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
 /// Действия меню трея (только Windows).
 #[cfg(windows)]
-fn tray_action(runtime: &pswitcher::runtime::Runtime, action: &str) {
+fn tray_action(runtime: &std::sync::Arc<pswitcher::runtime::Runtime>, action: &str) {
     match action {
         "tray:toggle_autoreplace" => {
             let mut settings = runtime.settings();
@@ -302,24 +332,31 @@ fn tray_action(runtime: &pswitcher::runtime::Runtime, action: &str) {
             }
         }
         "tray:settings" => {
-            // окно настроек (задача 16): вернуть изменённые — применить
-            if let Some(new_settings) = pswitcher::win::dialogs::edit_settings(&runtime.settings())
-            {
-                runtime.apply_settings(new_settings);
-            }
+            // окно настроек (задача 16) — в выделенном потоке: трей не блокируется,
+            // применяем изменённые настройки после «Сохранить» (задача 29)
+            let runtime = std::sync::Arc::clone(runtime);
+            let _opened = pswitcher::win::dialogs::edit_settings_detached(
+                &runtime.settings(),
+                move |new_settings| runtime.apply_settings(new_settings),
+            );
+            // повторный клик, пока окно открыто, игнорируется
         }
         "tray:clipboard" => {
-            // окно буфера обмена и шаблонов (задача 18)
-            pswitcher::win::dialogs::clipboard_window(runtime);
+            // окно буфера обмена и шаблонов (задача 18) — в выделенном потоке;
+            // Arc держит Runtime живым на время работы окна (задача 29)
+            let _opened =
+                pswitcher::win::dialogs::clipboard_window_detached(std::sync::Arc::clone(runtime));
         }
         // действия ядра (как хоткеи): конвертация, смена раскладки, проверки
-        _ => runtime.fire_action(action),
+        _ => {
+            runtime.fire_action(action);
+        }
     }
 }
 
 fn usage_text() -> String {
     format!(
-        "pswitch {} — ядро P_Switcher (Rust): раскладка, детектор, текстовые операции\n\
+        "pswitch {} - ядро P_Switcher (Rust): раскладка, детектор, текстовые операции\n\
          \n\
          Использование: pswitch <КОМАНДА> [АРГУМЕНТЫ]\n\
          \n\
@@ -329,7 +366,8 @@ fn usage_text() -> String {
          \x20 case <РЕЖИМ> <ТЕКСТ>              Регистр: upper|lower|sentence|title|invert\n\
          \x20 translit <ТЕКСТ> [--to en|ru]     Транслит ГОСТ 7.79-2000 (система Б)\n\
          \x20 diff <ОРИГИНАЛ> <ИСПРАВЛЕННЫЙ>    Пословный дифф правок\n\
-         \x20 run [--default-settings]          Запустить приложение (только Windows)\n\
+         \x20 run [--no-ui] [--default-settings]   Запустить приложение (только Windows);\
+         без --no-ui - трей-UI
          \x20 help | version                    Справка | версия\n",
         env!("CARGO_PKG_VERSION")
     )

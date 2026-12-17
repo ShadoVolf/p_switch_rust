@@ -168,6 +168,36 @@ pub fn language_label(lang: Option<Language>) -> &'static str {
     }
 }
 
+/// Заменить типографские спецсимволы на символы обычной (EN/RU) раскладки.
+///
+/// Стандартные шрифты контролов Win32 (Edit/Button/Static) рисуют «…», «→»,
+/// «—», «⏎», ««»» не во всех шрифтах/кодировках (квадраты или мусор), а
+/// консоль Windows (cp866) — тем более. Все строки, идущие на экран (окна,
+/// меню трея, подсказки, вывод CLI), проходят через эту функцию: только
+/// символы, набираемые обычной раскладкой.
+pub fn plain_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '…' => out.push_str("..."),
+            '→' => out.push_str("->"),
+            '←' => out.push_str("<-"),
+            '↔' => out.push_str("<->"),
+            '—' | '–' => out.push('-'),
+            '⏎' => out.push_str("\\n"),
+            '«' | '»' | '„' | '“' | '”' => out.push('"'),
+            '‘' | '’' => out.push('\''),
+            '•' => out.push('*'),
+            '×' => out.push('x'),
+            '≠' => out.push_str("!="),
+            '≥' => out.push_str(">="),
+            '≤' => out.push_str("<="),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Подсказка значка трея (несколько строк).
 pub fn tray_tooltip(lang: Option<Language>, enabled: bool, profile: &str) -> String {
     let state = if enabled {
@@ -248,7 +278,7 @@ pub fn tray_menu(settings: &Settings, last_word: Option<&str>) -> Vec<MenuItem> 
     if let Some(word) = last_word {
         if !word.is_empty() {
             items.push(MenuItem::simple(
-                format!("Слово «{word}» — в исключения"),
+                format!("Слово \"{word}\" - в исключения"),
                 "tray:exclude_word",
             ));
         }
@@ -263,9 +293,9 @@ pub fn tray_menu(settings: &Settings, last_word: Option<&str>) -> Vec<MenuItem> 
             ));
         }
     }
-    items.push(MenuItem::simple("Настройки…", "tray:settings"));
+    items.push(MenuItem::simple("Настройки...", "tray:settings"));
     items.push(MenuItem::simple(
-        "Буфер обмена и шаблоны…",
+        "Буфер обмена и шаблоны...",
         "tray:clipboard",
     ));
     items.push(MenuItem::simple("Выход", "tray:quit"));
@@ -355,27 +385,28 @@ impl ConfirmationModel {
     }
 }
 
-/// Подпись одной правки (как в P_Switcher `_edit_label`).
+/// Подпись одной правки (как в P_Switcher `_edit_label`); только символы
+/// обычной раскладки (см. [`plain_text`]).
 fn edit_label(edit: &EditSpan, max_len: usize) -> String {
     let preview = |text: &str| -> String {
-        let text = text.replace('\n', "⏎");
+        let text = text.replace('\n', "\\n");
         if text.chars().count() <= max_len {
             text
         } else {
-            let cut: String = text.chars().take(max_len - 1).collect();
-            format!("{cut}…")
+            let cut: String = text.chars().take(max_len - 3).collect();
+            format!("{cut}...")
         }
     };
     if !edit.original.is_empty() && !edit.replacement.is_empty() {
         format!(
-            "«{}» → «{}»",
+            "\"{}\" -> \"{}\"",
             preview(&edit.original),
             preview(&edit.replacement)
         )
     } else if !edit.original.is_empty() {
-        format!("«{}» — удалить", preview(&edit.original))
+        format!("\"{}\" - удалить", preview(&edit.original))
     } else {
-        format!("вставить «{}»", preview(&edit.replacement))
+        format!("вставить \"{}\"", preview(&edit.replacement))
     }
 }
 
@@ -402,7 +433,7 @@ mod tests {
         assert!(t.contains("русская (RU)"));
         assert!(t.contains("включено"));
         assert!(t.contains("Ollama"));
-        let t2 = tray_tooltip(None, false, "—");
+        let t2 = tray_tooltip(None, false, "-");
         assert!(t2.contains("раскладка неизвестна"));
         assert!(t2.contains("выключено"));
     }
@@ -440,7 +471,7 @@ mod tests {
         settings.ai.active_profile = "Ollama".into();
         let menu = tray_menu(&settings, Some("ghbdtn"));
         let labels: Vec<&str> = menu.iter().map(|i| i.label.as_str()).collect();
-        assert!(labels.iter().any(|l| l.contains("«ghbdtn»")));
+        assert!(labels.iter().any(|l| l.contains("\"ghbdtn\"")));
         // активный профиль с галочкой
         let ollama = menu.iter().find(|i| i.label == "AI: Ollama").unwrap();
         assert_eq!(ollama.checked, Some(true));
@@ -466,7 +497,7 @@ mod tests {
         let mut edits = compute_edits("превет мир", "привет мир");
         let model = ConfirmationModel::new("превет мир", edits.clone(), false);
         let labels = model.edit_labels(64);
-        assert_eq!(labels, vec!["«превет» → «привет»"]);
+        assert_eq!(labels, vec!["\"превет\" -> \"привет\""]);
         // длинные фрагменты обрезаются
         let long = "x".repeat(100);
         edits = vec![crate::core::textops::EditSpan::new(
@@ -477,8 +508,8 @@ mod tests {
         )];
         let model = ConfirmationModel::new(long.clone(), edits, false);
         let label = &model.edit_labels(10)[0];
-        assert!(label.contains('…'));
-        assert!(label.starts_with("«xxxxxxxxx…»"));
+        assert!(label.contains("..."));
+        assert!(label.starts_with("\"xxxxxxx...\""));
         // удаление и вставка
         let edits = vec![
             crate::core::textops::EditSpan::new(0, 3, "abc", ""),
@@ -486,8 +517,50 @@ mod tests {
         ];
         let model = ConfirmationModel::new("abc", edits, false);
         let labels = model.edit_labels(64);
-        assert_eq!(labels[0], "«abc» — удалить");
-        assert_eq!(labels[1], "вставить «xyz»");
+        assert_eq!(labels[0], "\"abc\" - удалить");
+        assert_eq!(labels[1], "вставить \"xyz\"");
+    }
+
+    #[test]
+    fn plain_text_replaces_specials() {
+        assert_eq!(plain_text("«а» → «б»…"), "\"а\" -> \"б\"...");
+        assert_eq!(plain_text("а — б — в"), "а - б - в");
+        assert_eq!(plain_text("строка⏎вторая"), "строка\\nвторая");
+        assert_eq!(
+            plain_text("x ≥ 1, y ≤ 2, a ≠ b, 3 × 4"),
+            "x >= 1, y <= 2, a != b, 3 x 4"
+        );
+        assert_eq!(plain_text("уже обычный текст"), "уже обычный текст");
+    }
+
+    #[test]
+    fn ui_strings_only_normal_layout() {
+        // всё, что видит пользователь, набирается обычной раскладкой:
+        // ASCII + русские буквы + перевод строки
+        let allowed =
+            |c: char| c.is_ascii() || matches!(c, 'А'..='Я' | 'а'..='я' | 'Ё' | 'ё' | '\n');
+        let settings = Settings::default();
+        for item in tray_menu(&settings, Some("ghbdtn")) {
+            assert!(
+                item.label.chars().all(allowed),
+                "спецсимвол в пункте меню: {:?}",
+                item.label
+            );
+        }
+        let tooltip = tray_tooltip(Some(Language::Ru), true, "Ollama");
+        assert!(tooltip.chars().all(allowed));
+        // подписи правок: с переносами строк, длинными фрагментами, вставкой
+        let edits = vec![
+            crate::core::textops::EditSpan::new(0, 3, "abc\nz", "xyz"),
+            crate::core::textops::EditSpan::new(3, 3, "", "новая строка\n"),
+        ];
+        let model = ConfirmationModel::new("текст правок", edits, false);
+        for label in model.edit_labels(10) {
+            assert!(
+                label.chars().all(allowed),
+                "спецсимвол в подписи правки: {label:?}"
+            );
+        }
     }
 
     #[test]

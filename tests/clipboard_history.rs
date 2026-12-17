@@ -38,8 +38,20 @@ fn snapshot_defaults() {
     let s = ClipboardSnapshot {
         text: Some("hi".into()),
         has_text: true,
+        dib: None,
+        has_dib: false,
+        restorable: true,
     };
     assert!(s.has_text && s.text.as_deref() == Some("hi"));
+    // нересторабельный снимок (чужие форматы, например файлы CF_HDROP)
+    let foreign = ClipboardSnapshot {
+        text: None,
+        has_text: false,
+        dib: None,
+        has_dib: false,
+        restorable: false,
+    };
+    assert!(s.restorable && !foreign.restorable);
 }
 
 #[test]

@@ -39,14 +39,40 @@ pub enum ClipKind {
     Other,
 }
 
-/// Снимок текстового содержимого (для временной подмены).
+/// Снимок содержимого буфера (для временной подмены и восстановления).
+///
+/// `restorable=false` — в буфере есть форматы, которые снимок не
+/// восстанавливает (скопированные файлы CF_HDROP и прочие чужие): restore
+/// обязан отказаться от записи, иначе чужое содержимое теряется безвозвратно
+/// (Python-баг #37: «Копировать» в Проводнике не работает, «Вставить» серый).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardSnapshot {
     /// Текст (если в буфере было что-то текстовое).
     pub text: Option<String>,
     /// Был ли текст в буфере.
     pub has_text: bool,
+    /// Изображение (сырые байты CF_DIB), если было.
+    pub dib: Option<Vec<u8>>,
+    /// Было ли изображение в буфере.
+    pub has_dib: bool,
+    /// Снимок можно восстановить без потери чужих форматов.
+    pub restorable: bool,
 }
+
+/// Форматы, которые снимок восстанавливает: Unicode-текст (спутники
+/// CF_TEXT/CF_OEMTEXT/CF_LOCALE система создаёт к нему сама) и картинка
+/// CF_DIB (CF_PALETTE — сопутствующая палитра, дублируется в заголовке DIB).
+/// Всё прочее — CF_HDROP (скопированные файлы), CF_BITMAP, CF_DIBV5 и
+/// зарегистрированные форматы приложений — снимок не сохраняет.
+#[cfg(windows)]
+const RESTORABLE_FORMATS: &[crate::win::ffi::UINT] = &[
+    1,  // CF_TEXT
+    7,  // CF_OEMTEXT
+    8,  // CF_DIB
+    9,  // CF_PALETTE
+    13, // CF_UNICODETEXT
+    16, // CF_LOCALE
+];
 
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -250,6 +276,10 @@ impl ClipboardHistory {
             return Some(self.add_entry(entry));
         }
         let text = get_text()?;
+        if text.is_empty() {
+            // пустая подмена на время пробы выделения — не запись истории
+            return None;
+        }
         if self.last_text.lock().expect("last text lock").as_deref() == Some(text.as_str()) {
             return None;
         }
@@ -420,17 +450,26 @@ fn set_text_once(data: &[u16]) -> bool {
     }
 }
 
-/// Записать `CF_UNICODETEXT` при открытом буфере.
+/// Записать `CF_UNICODETEXT` при открытом буфере (с очисткой прежнего).
 #[cfg(windows)]
 unsafe fn write_clipboard_text(data: &[u16]) -> bool {
-    use crate::win::ffi::{
-        CF_UNICODETEXT, EmptyClipboard, GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock,
-        GlobalUnlock, SetClipboardData,
-    };
+    use crate::win::ffi::EmptyClipboard;
     unsafe {
         if EmptyClipboard() == 0 {
             return false;
         }
+        put_clipboard_text(data)
+    }
+}
+
+/// Положить `CF_UNICODETEXT` в ОТКРЫТЫЙ буфер без EmptyClipboard.
+#[cfg(windows)]
+unsafe fn put_clipboard_text(data: &[u16]) -> bool {
+    use crate::win::ffi::{
+        CF_UNICODETEXT, GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
+        SetClipboardData,
+    };
+    unsafe {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(data));
         if hmem.is_null() {
             return false;
@@ -451,35 +490,127 @@ unsafe fn write_clipboard_text(data: &[u16]) -> bool {
     }
 }
 
-/// Снимок текущего текстового содержимого.
+/// Снимок текущего содержимого: текст + изображение.
+///
+/// `restorable=false`, когда в буфере есть форматы вне `RESTORABLE_FORMATS`
+/// (например, скопированные файлы CF_HDROP): восстановление такой буфер
+/// затёрло бы — restore обязан отказаться от записи, а проба выделения —
+/// вообще не начинаться (#37).
 pub fn snapshot() -> ClipboardSnapshot {
     #[cfg(windows)]
     {
+        if foreign_content_present() {
+            return ClipboardSnapshot {
+                text: None,
+                has_text: false,
+                dib: None,
+                has_dib: false,
+                restorable: false,
+            };
+        }
         let t = get_text();
-        let has_text = t.is_some();
-        ClipboardSnapshot { text: t, has_text }
+        let dib = get_dib();
+        ClipboardSnapshot {
+            has_text: t.is_some(),
+            has_dib: dib.is_some(),
+            text: t,
+            dib,
+            restorable: true,
+        }
     }
     #[cfg(not(windows))]
     {
         ClipboardSnapshot {
             text: None,
             has_text: false,
+            dib: None,
+            has_dib: false,
+            restorable: false,
         }
     }
 }
 
-/// Восстановить текстовый снимок (если был текст).
+/// Есть ли в открытом буфере форматы, которые снимок не сохраняет?
+///
+/// Только Windows; вне Windows и при ошибке — «есть» (безопасная сторона:
+/// проба выделения отступает, ничего не ломая).
+#[cfg(windows)]
+fn foreign_content_present() -> bool {
+    unsafe {
+        if crate::win::ffi::OpenClipboard(std::ptr::null_mut()) == 0 {
+            return true; // буфер занят: считаем содержимое чужим
+        }
+        let mut restorable_only = true;
+        let mut fmt = crate::win::ffi::EnumClipboardFormats(0);
+        while fmt != 0 {
+            if !RESTORABLE_FORMATS.contains(&fmt) {
+                restorable_only = false;
+                break;
+            }
+            fmt = crate::win::ffi::EnumClipboardFormats(fmt);
+        }
+        crate::win::ffi::CloseClipboard();
+        !restorable_only
+    }
+}
+
+/// Восстановить снимок (текст и/или изображение).
+///
+/// `false` — восстанавливать нечего, буфер недоступен или снимок
+/// нересторабельный: запись перезаписала бы чужие форматы (файлы CF_HDROP
+/// и прочие), которых в снимке нет (#37).
 pub fn restore(snap: &ClipboardSnapshot) -> bool {
+    if !snap.restorable {
+        return false;
+    }
+    if !snap.has_text && !snap.has_dib {
+        return false;
+    }
     #[cfg(windows)]
     {
-        match snap.text.as_deref() {
-            Some(text) if snap.has_text => set_text(text),
-            _ => false,
-        }
+        restore_all(snap)
     }
     #[cfg(not(windows))]
     {
-        let _ = snap;
+        false
+    }
+}
+
+/// Запись снимка в буфер: изображение + текст ОДНИМ открытием буфера
+/// (порядок важен: каждый put не очищает буфер, EmptyClipboard — один раз).
+#[cfg(windows)]
+fn restore_all(snap: &ClipboardSnapshot) -> bool {
+    unsafe {
+        for _ in 0..5 {
+            if crate::win::ffi::OpenClipboard(std::ptr::null_mut()) != 0 {
+                let ok = if crate::win::ffi::EmptyClipboard() == 0 {
+                    false
+                } else {
+                    let dib_ok = snap
+                        .dib
+                        .as_deref()
+                        .map(|dib| put_clipboard_dib(dib))
+                        .unwrap_or(true);
+                    let text_data: Vec<u16> = snap
+                        .text
+                        .as_deref()
+                        .map(|t| t.encode_utf16().chain(std::iter::once(0)).collect())
+                        .unwrap_or_default();
+                    let text_ok = if snap.has_text {
+                        put_clipboard_text(&text_data)
+                    } else {
+                        true
+                    };
+                    dib_ok && text_ok
+                };
+                crate::win::ffi::CloseClipboard();
+                if ok {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        eprintln!("pswitcher: не удалось восстановить буфер обмена (restore)");
         false
     }
 }
@@ -487,10 +618,19 @@ pub fn restore(snap: &ClipboardSnapshot) -> bool {
 /// Подменить буфер на `text`, по выходу из области видимости восстановить
 /// прежнее содержимое (аналог context-менеджера `temporary_text`).
 ///
+/// Буфер с невосстановимым содержимым (скопированные файлы и прочие чужие
+/// форматы) НЕ подменяется: подмена опустошала бы его EmptyClipboard-ом, а
+/// восстановление вернуло бы только текст — чужое содержимое терялось
+/// безвозвратно (#37). Возврат `None` — подмена не выполнена или не удалась.
+///
 /// `None` — не удалось записать текст. Только Windows.
 #[cfg(windows)]
 pub fn temporary_text(text: &str) -> Option<TemporaryText> {
     let snap = snapshot();
+    if !snap.restorable {
+        eprintln!("pswitcher: буфер с чужими форматами не подменяется (файлы и т.п.)");
+        return None;
+    }
     if !set_text(text) {
         return None;
     }
@@ -712,17 +852,25 @@ fn set_image_once(dib: &[u8]) -> bool {
     }
 }
 
-/// Записать `CF_DIB` при открытом буфере.
+/// Записать `CF_DIB` при открытом буфере (с очисткой прежнего).
 #[cfg(windows)]
 unsafe fn write_clipboard_dib(dib: &[u8]) -> bool {
-    use crate::win::ffi::{
-        EmptyClipboard, GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock,
-        SetClipboardData,
-    };
+    use crate::win::ffi::EmptyClipboard;
     unsafe {
         if EmptyClipboard() == 0 {
             return false;
         }
+        put_clipboard_dib(dib)
+    }
+}
+
+/// Положить `CF_DIB` в ОТКРЫТЫЙ буфер без EmptyClipboard.
+#[cfg(windows)]
+unsafe fn put_clipboard_dib(dib: &[u8]) -> bool {
+    use crate::win::ffi::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, SetClipboardData,
+    };
+    unsafe {
         let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len());
         if hmem.is_null() {
             return false;

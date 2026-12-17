@@ -94,13 +94,16 @@ fn restore_without_text_is_noop() {
     let snap = ClipboardSnapshot {
         text: None,
         has_text: false,
+        dib: None,
+        has_dib: false,
+        restorable: true,
     };
     assert!(!restore(&snap));
 }
 
 #[test]
 fn hook_start_stop() {
-    let mut hook = KeyboardHook::new().on_event(|_, _| {});
+    let mut hook = KeyboardHook::new().on_event(|_, _, _| false);
     match hook.start() {
         Ok(()) => {
             assert!(hook.is_running());
@@ -128,11 +131,12 @@ fn hook_sees_sendinput_unicode() {
     let flag = Arc::clone(&seen);
     let mut hook = KeyboardHook::new()
         .ignore_injected(false)
-        .on_event(move |ev, _| {
+        .on_event(move |ev, _, _| {
             // KEYEVENTF_UNICODE приходит как VK_PACKET
             if ev.vk == 0xE7 {
                 flag.store(true, Ordering::SeqCst);
             }
+            false
         });
     hook.start().expect("хук должен установиться");
     std::thread::sleep(Duration::from_millis(100));

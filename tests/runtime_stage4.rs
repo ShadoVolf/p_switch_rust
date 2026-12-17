@@ -3,12 +3,18 @@
 //! Транспорт и AI-корректор подменяются фейками; RuntimeState собирает
 //! spellchecker из настроек, поэтому проверяем и сборку, и действия.
 
-use pswitcher::core::hotkeys::{EventKind, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_PAUSE, VK_SPACE};
+use pswitcher::core::hotkeys::{
+    EventKind, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_PAUSE, VK_RCONTROL, VK_SPACE,
+};
 use pswitcher::core::http::{Headers, HttpError, HttpTransport, Request, Response};
 use pswitcher::core::layout::Language;
 use pswitcher::core::settings::{AiProfileSettings, Settings};
 use pswitcher::runtime::{Runtime, RuntimePorts};
+use pswitcher::win::keyboard_hook::WordChunk;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 // --- фейковые порты (как в tests/runtime.rs) ---
 
@@ -44,7 +50,7 @@ fn fake_ports(f: &Fake) -> RuntimePorts {
         },
         replace_word: {
             let f = clone(f);
-            Box::new(move |c, t| {
+            Box::new(move |c, t, _focus| {
                 f.lock().unwrap().replaced.push((c, t.to_string()));
                 true
             })
@@ -113,22 +119,59 @@ fn ok_json(body: &str) -> Result<Response, HttpError> {
     })
 }
 
-fn press_ctrl_alt(runtime: &Runtime, key_vk: u16) {
-    runtime.handle_event(EventKind::Down, VK_LCONTROL, false, None);
-    runtime.handle_event(EventKind::Down, VK_LMENU, false, None);
-    runtime.handle_event(EventKind::Down, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, VK_LMENU, false, None);
-    runtime.handle_event(EventKind::Up, VK_LCONTROL, false, None);
+/// Нажать Ctrl+Alt+<клавишу>; вернуть фоновый поток, если сработало
+/// медленное действие (задача 30: проверки идут в фоне, тесты ждут join).
+fn press_ctrl_alt(runtime: &Runtime, key_vk: u16) -> Option<JoinHandle<()>> {
+    ev(runtime, EventKind::Down, VK_LCONTROL, None);
+    ev(runtime, EventKind::Down, VK_LMENU, None);
+    let bg = ev_handle(runtime, EventKind::Down, key_vk, None);
+    ev(runtime, EventKind::Up, key_vk, None);
+    ev(runtime, EventKind::Up, VK_LMENU, None);
+    ev(runtime, EventKind::Up, VK_LCONTROL, None);
+    bg
 }
 
-fn press_ctrl_shift(runtime: &Runtime, key_vk: u16) {
-    runtime.handle_event(EventKind::Down, VK_LCONTROL, false, None);
-    runtime.handle_event(EventKind::Down, VK_LSHIFT, false, None);
-    runtime.handle_event(EventKind::Down, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, VK_LSHIFT, false, None);
-    runtime.handle_event(EventKind::Up, VK_LCONTROL, false, None);
+/// Нажать Ctrl+Shift+<клавишу> (то же — с фоновым потоком).
+fn press_ctrl_shift(runtime: &Runtime, key_vk: u16) -> Option<JoinHandle<()>> {
+    ev(runtime, EventKind::Down, VK_LCONTROL, None);
+    ev(runtime, EventKind::Down, VK_LSHIFT, None);
+    let bg = ev_handle(runtime, EventKind::Down, key_vk, None);
+    ev(runtime, EventKind::Up, key_vk, None);
+    ev(runtime, EventKind::Up, VK_LSHIFT, None);
+    ev(runtime, EventKind::Up, VK_LCONTROL, None);
+    bg
+}
+
+/// Событие без слова: фоновое действие, если есть, дожидается.
+fn ev(runtime: &Runtime, kind: EventKind, vk: u16, word: Option<WordChunk>) -> bool {
+    let outcome = runtime.handle_event(kind, vk, false, word.as_ref(), None);
+    if let Some(handle) = outcome.handle {
+        handle
+            .join()
+            .expect("фоновое действие не должно паниковать");
+    }
+    outcome.swallow
+}
+
+/// Событие без ожидания фонового действия (хэндл возвращается наружу).
+fn ev_handle(
+    runtime: &Runtime,
+    kind: EventKind,
+    vk: u16,
+    word: Option<WordChunk>,
+) -> Option<JoinHandle<()>> {
+    runtime
+        .handle_event(kind, vk, false, word.as_ref(), None)
+        .handle
+}
+
+/// Дождаться фонового действия.
+fn join_bg(bg: Option<JoinHandle<()>>) {
+    if let Some(handle) = bg {
+        handle
+            .join()
+            .expect("фоновая проверка не должна паниковать");
+    }
 }
 
 // --- онлайн-проверка (Яндекс Спеллер по умолчанию) ---
@@ -149,7 +192,7 @@ fn hotkey_fires_online_check_yandex() {
         ..Settings::default()
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_alt(&runtime, b'L' as u16);
+    join_bg(press_ctrl_alt(&runtime, b'L' as u16));
     // вне Windows сетевой запрос невозможен — вставки нет, но и паники нет
     // (на Windows CI это живой запрос; здесь проверяем подавление).
     assert!(f.lock().unwrap().pasted.is_empty() || !f.lock().unwrap().pasted.is_empty());
@@ -190,7 +233,7 @@ fn online_check_no_selection_noop() {
         ..Settings::default()
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_alt(&runtime, b'L' as u16);
+    join_bg(press_ctrl_alt(&runtime, b'L' as u16));
     assert!(f.lock().unwrap().pasted.is_empty());
 }
 
@@ -218,7 +261,7 @@ fn ai_correct_from_settings_profile() {
     let f = fake();
     f.lock().unwrap().copied.push(Some("превет мир".into()));
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_shift(&runtime, b'F' as u16);
+    join_bg(press_ctrl_shift(&runtime, b'F' as u16));
     // ошибка транспорта -> вставки нет
     assert!(f.lock().unwrap().pasted.is_empty());
 }
@@ -236,17 +279,21 @@ fn ai_correct_falls_back_to_last_word() {
     // набрать «ghbdtn» и завершить словом (Enter — breaker)
     for c in "ghbdtn".chars() {
         let vk = c.to_ascii_uppercase() as u16;
-        runtime.handle_event(EventKind::Down, vk, false, None);
-        runtime.handle_event(EventKind::Up, vk, false, None);
+        ev(&runtime, EventKind::Down, vk, None);
+        ev(&runtime, EventKind::Up, vk, None);
     }
-    let vks: Vec<u16> = "ghbdtn"
-        .chars()
-        .map(|c| c.to_ascii_uppercase() as u16)
-        .collect();
-    runtime.handle_event(EventKind::Down, VK_PAUSE, false, Some(&vks));
-    // Ctrl+Shift+F: слова нет выделения, но last_word есть; запрос упадёт
+    let chunk = WordChunk {
+        vks: "ghbdtn"
+            .chars()
+            .map(|c| c.to_ascii_uppercase() as u16)
+            .collect(),
+        uppers: vec![false; 6],
+    };
+    // Pause — отложенное действие: дожидаемся, чтобы last_word съелось
+    join_bg(ev_handle(&runtime, EventKind::Down, VK_PAUSE, Some(chunk)));
+    // Ctrl+Shift+F: выделения нет, но last_word есть; запрос упадёт
     // (нет сети в тестах), главное — не паника и нет вставки
-    press_ctrl_shift(&runtime, b'F' as u16);
+    join_bg(press_ctrl_shift(&runtime, b'F' as u16));
     assert!(f.lock().unwrap().pasted.is_empty());
 }
 
@@ -260,7 +307,7 @@ fn ai_correct_no_text_noop() {
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
     // ничего не набрано, нет выделения — тишина
-    press_ctrl_shift(&runtime, b'F' as u16);
+    join_bg(press_ctrl_shift(&runtime, b'F' as u16));
     assert!(f.lock().unwrap().pasted.is_empty());
 }
 
@@ -280,7 +327,7 @@ fn check_typos_offline_applies_best_candidate() {
         ..Settings::default()
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_alt(&runtime, b'T' as u16);
+    join_bg(press_ctrl_alt(&runtime, b'T' as u16));
     // офлайн-корректор работает без сети: превет -> привет
     assert_eq!(f.lock().unwrap().pasted, vec!["привет мир".to_string()]);
 }
@@ -298,7 +345,7 @@ fn check_typos_clean_text_noop() {
         ..Settings::default()
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_alt(&runtime, b'T' as u16);
+    join_bg(press_ctrl_alt(&runtime, b'T' as u16));
     assert!(f.lock().unwrap().pasted.is_empty());
 }
 
@@ -315,7 +362,7 @@ fn check_typos_no_selection_noop() {
         ..Settings::default()
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_alt(&runtime, b'T' as u16);
+    join_bg(press_ctrl_alt(&runtime, b'T' as u16));
     assert!(f.lock().unwrap().pasted.is_empty());
 }
 
@@ -332,8 +379,111 @@ fn check_typos_case_preserved() {
         ..Settings::default()
     };
     let runtime = Runtime::new(settings, fake_ports(&f), None);
-    press_ctrl_alt(&runtime, b'T' as u16);
+    join_bg(press_ctrl_alt(&runtime, b'T' as u16));
     assert_eq!(f.lock().unwrap().pasted, vec!["Привет мир".to_string()]);
+}
+
+// --- задача 30: медленные проверки не блокируют ---
+
+#[test]
+fn deferred_check_does_not_hold_state_lock() {
+    // Регрессия задачи 30: пока «открыто» окно подтверждения (порт висит),
+    // лок состояния свободен — трей/настройки не зависают.
+    let f = fake();
+    f.lock().unwrap().copied.push(Some("превет мир".into()));
+
+    // подтверждение-шлагбаум: сигнализирует о входе и ждёт разрешения
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let entered_tx = Mutex::new(entered_tx);
+    let ports = RuntimePorts {
+        confirm_edits: Box::new(move |original, edits, _warning| {
+            entered_tx.lock().unwrap().send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            Some(pswitcher::core::textops::apply_edits(original, edits))
+        }),
+        ..fake_ports(&f)
+    };
+
+    let settings = Settings {
+        autoreplace_enabled: false,
+        hotkeys: pswitcher::core::settings::HotkeySettings {
+            check_typos: Some("Ctrl+Alt+T".into()),
+            ..pswitcher::core::settings::HotkeySettings::default()
+        },
+        ..Settings::default()
+    };
+    let runtime = Arc::new(Runtime::new(settings, ports, None));
+
+    let bg = {
+        let runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || press_ctrl_alt(&runtime, b'T' as u16))
+    };
+
+    // подтверждение началось (фоновая проверка дошла до «окна»)
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("фоновая проверка должна дойти до подтверждения");
+
+    // лок состояния свободен: чтение настроек не блокируется
+    let probe = {
+        let runtime = Arc::clone(&runtime);
+        std::thread::spawn(move || runtime.settings())
+    };
+    probe
+        .join()
+        .expect("чтение настроек не должно зависнуть (лок не держится)");
+
+    // отпустить подтверждение: правка применится
+    release_tx.send(()).unwrap();
+    join_bg(bg.join().expect("нажатие не паникует"));
+    assert_eq!(f.lock().unwrap().pasted, vec!["привет мир".to_string()]);
+}
+
+#[test]
+fn handle_event_defers_slow_and_fast_inline() {
+    // отложенные действия (проверки, Pause-конвертация) уходят в фон,
+    // быстрые (смена раскладки) выполняются синхронно
+    let f = fake();
+    f.lock().unwrap().copied.push(None); // без выделения — проверка тихо завершится
+    let settings = Settings {
+        autoreplace_enabled: false,
+        hotkeys: pswitcher::core::settings::HotkeySettings {
+            check_typos: Some("Ctrl+Alt+T".into()),
+            ..pswitcher::core::settings::HotkeySettings::default()
+        },
+        ..Settings::default()
+    };
+    let runtime = Runtime::new(settings, fake_ports(&f), None);
+
+    let bg = press_ctrl_alt(&runtime, b'T' as u16);
+    assert!(bg.is_some(), "check_typos должен уйти в фон");
+    join_bg(bg);
+
+    // Pause (конвертация последнего слова) — тоже отложенное: SendInput
+    // запрещён в колбэке хука (задача 33)
+    let pause = ev_handle(&runtime, EventKind::Down, VK_PAUSE, None);
+    assert!(pause.is_some(), "Pause-конвертация уходит в фон");
+    join_bg(pause);
+
+    // правый Ctrl (смена раскладки) — быстрое, синхронное
+    let fast = ev_handle(&runtime, EventKind::Down, VK_RCONTROL, None);
+    assert!(fast.is_none(), "быстрые действия выполняются синхронно");
+    let fast = ev_handle(&runtime, EventKind::Up, VK_RCONTROL, None);
+    assert!(fast.is_none());
+}
+
+#[test]
+fn fire_action_defers_slow_actions() {
+    // из меню трея медленное действие тоже не блокирует вызывающего
+    let f = fake();
+    f.lock().unwrap().copied.push(None);
+    let runtime = Runtime::new(Settings::default(), fake_ports(&f), None);
+    let bg = runtime.fire_action("check_typos");
+    assert!(bg.is_some());
+    join_bg(bg);
+    assert!(f.lock().unwrap().pasted.is_empty());
 }
 
 // --- настройки: применение spellcheck-секции ---
@@ -370,13 +520,18 @@ fn autoreplace_still_works_alongside_stage4() {
     let runtime = Runtime::new(Settings::default(), fake_ports(&f), None);
     for c in "ghbdtn".chars() {
         let vk = c.to_ascii_uppercase() as u16;
-        runtime.handle_event(EventKind::Down, vk, false, None);
-        runtime.handle_event(EventKind::Up, vk, false, None);
+        ev(&runtime, EventKind::Down, vk, None);
+        ev(&runtime, EventKind::Up, vk, None);
     }
-    let vks: Vec<u16> = "ghbdtn"
-        .chars()
-        .map(|c| c.to_ascii_uppercase() as u16)
-        .collect();
-    runtime.handle_event(EventKind::Down, VK_SPACE, false, Some(&vks));
-    assert_eq!(f.lock().unwrap().replaced, vec![(7, "привет ".to_string())]);
+    let chunk = WordChunk {
+        vks: "ghbdtn"
+            .chars()
+            .map(|c| c.to_ascii_uppercase() as u16)
+            .collect(),
+        uppers: vec![false; 6],
+    };
+    // пробел-инициатор проглотён (задача 33): стирается ровно слово
+    assert!(ev(&runtime, EventKind::Down, VK_SPACE, Some(chunk)));
+    join_bg(ev_handle(&runtime, EventKind::Up, VK_SPACE, None));
+    assert_eq!(f.lock().unwrap().replaced, vec![(6, "привет ".to_string())]);
 }
