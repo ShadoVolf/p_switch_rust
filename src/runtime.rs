@@ -107,8 +107,10 @@ struct RuntimeState {
     detector: Detector,
     autoreplace: AutoReplace,
     exclusions: Exclusions,
-    offline_corrector: OfflineTypoCorrector,
-    spellchecker: Option<SpellChecker>,
+    /// `Arc`: фоновая проверка берёт снимок корректора и работает без лока
+    /// состояния (сеть/окно подтверждения могут длиться секунды).
+    offline_corrector: Arc<OfflineTypoCorrector>,
+    spellchecker: Option<Arc<SpellChecker>>,
     /// AI-корректор активного профиля (`None` — внешняя подмена в тестах).
     ai_corrector: Option<Arc<AiCorrector>>,
     /// Последнее слово (VK) и признак «завершено пробелом».
@@ -139,20 +141,21 @@ impl RuntimeState {
             settings.autoreplace_enabled,
         );
         let transport: Arc<dyn HttpTransport> = self.transport();
-        self.offline_corrector = OfflineTypoCorrector::new(
+        self.offline_corrector = Arc::new(OfflineTypoCorrector::new(
             freq,
             SpellingConfig {
                 min_word_len: settings.min_word_len,
                 ..SpellingConfig::default()
             },
-        );
+        ));
         self.spellchecker = make_spellchecker(
             &settings.spellcheck.service,
             &settings.spellcheck.languagetool_url,
             settings.spellcheck.languagetool_disable_style,
             transport,
         )
-        .ok();
+        .ok()
+        .map(Arc::new);
         self.ai_corrector = settings.ai.active().map(|profile_settings| {
             Arc::new(AiCorrector::new(
                 AiProfile::from_settings(profile_settings),
@@ -181,6 +184,10 @@ impl RuntimeState {
     }
 
     /// Обработать событие клавиатуры (вызывается из колбэка хука).
+    ///
+    /// Возвращает `Some(действие)`, если сработало медленное действие
+    /// (онлайн-проверка/AI/опечатки): его нужно выполнить в фоновом потоке,
+    /// не удерживая лок состояния и не блокируя колбэк хука (задача 30).
     fn handle_event(
         &mut self,
         ports: &RuntimePorts,
@@ -188,9 +195,9 @@ impl RuntimeState {
         vk: u16,
         injected: bool,
         word_vks: Option<&[u16]>,
-    ) {
+    ) -> Option<String> {
         if injected {
-            return;
+            return None;
         }
         // в приложениях-исключениях никаких вмешательств: события идут в
         // матчер (состояние не ломаем), но действия подавляем
@@ -219,9 +226,15 @@ impl RuntimeState {
 
         if let Some(action) = self.matcher.on_key(kind, vk) {
             if !app_excluded {
+                if is_slow_action(&action) {
+                    // сеть/окно подтверждения — в фон: лок состояния и колбэк
+                    // хука освобождаются сразу (задача 30)
+                    return Some(action);
+                }
                 self.fire_action(ports, &action);
             }
         }
+        None
     }
 
     fn autoreplace_word(&mut self, ports: &RuntimePorts, vks: &[u16]) {
@@ -262,9 +275,9 @@ impl RuntimeState {
             "convert_last_word" => self.convert_last_word(ports),
             "convert_selection" => self.convert_selection(ports),
             "switch_layout" => self.switch_layout(ports),
-            "check_spelling" => self.check_spelling_online(ports),
-            "ai_correct" => self.ai_correct(ports),
-            "check_typos" => self.check_typos_offline(ports),
+            // медленные действия (check_spelling/ai_correct/check_typos)
+            // сюда не доходят: выполняются в фоновом потоке без лока
+            // состояния — см. is_slow_action / run_deferred_action
             other => logging::global().warn(&format!("неизвестное действие хоткея: {other}")),
         }
     }
@@ -348,127 +361,6 @@ impl RuntimeState {
         (ports.switch_layout)(current.other());
     }
 
-    /// Ctrl+Alt+L: онлайн-проверка выделенного текста.
-    ///
-    /// Правки проходят окно подтверждения (этап 5): «исходный ↔
-    /// исправленный», галочка на каждую. Вне UI (порт-заглушка) —
-    /// применяется первая подсказка автоматически, как до этапа 5.
-    fn check_spelling_online(&mut self, ports: &RuntimePorts) {
-        let Some(checker) = &self.spellchecker else {
-            logging::global().warn("сервис онлайн-проверки не настроен");
-            return;
-        };
-        let Some(text) = (ports.copy_selection)() else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        let lang = self.spell_language(&text);
-        match checker.check(&text, lang) {
-            Ok(result) => {
-                let corrected = result.corrected_text();
-                if corrected == text {
-                    return;
-                }
-                if let Some(applied) = self.confirm(ports, &text, &corrected) {
-                    (ports.paste_text)(&applied);
-                }
-            }
-            Err(err) => logging::global().warn(&format!("онлайн-проверка не удалась: {err}")),
-        }
-    }
-
-    /// Окно подтверждения правок `original → corrected`.
-    ///
-    /// `None` — отменено или UI недоступен и правки не применяются; текст
-    /// отдаётся как есть, если правок нет.
-    fn confirm(&self, ports: &RuntimePorts, original: &str, corrected: &str) -> Option<String> {
-        if original == corrected {
-            return None;
-        }
-        let edits = crate::core::textops::compute_edits(original, corrected);
-        let warning = edits.len() >= self.settings.ai.max_edits_warning;
-        let confirmed = (ports.confirm_edits)(original, &edits, warning);
-        match confirmed {
-            Some(text) => (text != original).then_some(text),
-            // порт-заглушка (вне Windows): применить всё — консольный режим
-            None if self.ui_fallback => Some(corrected.to_string()),
-            None => None,
-        }
-    }
-
-    /// Язык проверки: из настроек или по буквам.
-    fn spell_language(&self, text: &str) -> Language {
-        match self.settings.spellcheck.language.as_str() {
-            "ru" => Language::Ru,
-            "en" => Language::En,
-            _ => detect_language(text, Language::En),
-        }
-    }
-
-    /// Ctrl+Shift+F: AI-коррекция выделенного (или последнего слова).
-    ///
-    /// Жёсткий промпт допускает только орфографию/пунктуацию/явную
-    /// грамматику; правки проходят окно подтверждения (этап 5).
-    fn ai_correct(&mut self, ports: &RuntimePorts) {
-        let Some(corrector) = self.ai_corrector.clone() else {
-            logging::global().warn("AI не настроен");
-            return;
-        };
-        let text = match (ports.copy_selection)() {
-            Some(text) if !text.trim().is_empty() => text,
-            _ => match self.last_word_text(ports) {
-                Some(word) => word,
-                None => {
-                    logging::global().warn("ai_correct: текста нет");
-                    return;
-                }
-            },
-        };
-        // Запрос к модели может занять секунды: не держим лок состояния
-        // дольше необходимого — отпускаем его на время ask.
-        match corrector.check(&text, &self.settings.spellcheck.language) {
-            Ok(correction) => {
-                if correction.corrected == text {
-                    return;
-                }
-                if correction.too_many_edits {
-                    logging::global().warn(&format!(
-                        "AI: слишком много правок ({})",
-                        correction.edits().len()
-                    ));
-                }
-                if let Some(applied) = self.confirm(ports, &text, &correction.corrected) {
-                    (ports.paste_text)(&applied);
-                }
-            }
-            Err(err) => logging::global().warn(&format!("AI-коррекция не удалась: {err}")),
-        }
-    }
-
-    /// Офлайн-проверка выделенного текста по словарю (без интернета).
-    ///
-    /// Правки проходят окно подтверждения (этап 5); без UI — лучший
-    /// кандидат каждого слова, как до этапа 5.
-    fn check_typos_offline(&mut self, ports: &RuntimePorts) {
-        let Some(text) = (ports.copy_selection)() else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        let lang = detect_language(&text, Language::En);
-        let edits = self.offline_corrector.check_text(&text, lang);
-        if edits.is_empty() {
-            return;
-        }
-        let corrected = self.offline_corrector.apply_text(&text, &edits);
-        if let Some(applied) = self.confirm(ports, &text, &corrected) {
-            (ports.paste_text)(&applied);
-        }
-    }
-
     /// Вставить шаблон по имени (хоткей или окно буфера обмена).
     ///
     /// Подстановки {date}/{time}/{datetime} — на момент вставки; имя
@@ -487,6 +379,216 @@ impl RuntimeState {
         let moment = (ports.local_moment)();
         let rendered = entry.render(&moment);
         (ports.paste_text)(&rendered);
+    }
+}
+
+// --- фоновые медленные проверки (задача 30) ---
+//
+// Онлайн-проверка/AI-коррекция/офлайн-опечатки включают Ctrl+C выделения,
+// сетевой запрос (секунды) и окно подтверждения (пока пользователь решает).
+// Раньше всё это выполнялось внутри колбэка хука под локом состояния:
+// (1) колбэк хука блокировался — Windows по таймауту LowLevelHooksTimeout
+// перестаёт звать хук и может молча снять его; (2) лок состояния держался
+// неограниченно долго — трей (опрос раскладки, чтение настроек) зависал,
+// а повторный вход из хука deadlock-ился на не-реентерабельном Mutex;
+// (3) окно подтверждения крутилось на потоке хука. Теперь такие действия
+// уходят в фоновый поток: хук возвращается мгновенно, лок берётся только
+// на короткий снимок состояния.
+
+/// Действия, которым нужны сеть и/или окно подтверждения: выполняются
+/// в фоновом потоке.
+fn is_slow_action(action: &str) -> bool {
+    matches!(action, "check_spelling" | "ai_correct" | "check_typos")
+}
+
+/// Снимок состояния для фоновой проверки: берётся под коротким локом,
+/// дальше проверка идёт без лока (сеть, окно подтверждения, вставка).
+struct CheckContext {
+    settings: Settings,
+    spellchecker: Option<Arc<SpellChecker>>,
+    ai_corrector: Option<Arc<AiCorrector>>,
+    offline_corrector: Arc<OfflineTypoCorrector>,
+    /// Последнее слово (fallback AI-проверки без выделения).
+    last_word: Option<String>,
+    /// Порт-заглушка подтверждения (вне UI): применять правки автоматически.
+    ui_fallback: bool,
+}
+
+impl CheckContext {
+    fn snapshot(state: &Arc<Mutex<RuntimeState>>, ports: &RuntimePorts) -> Option<Self> {
+        let s = state.lock().ok()?;
+        Some(Self {
+            settings: s.settings.clone(),
+            spellchecker: s.spellchecker.clone(),
+            ai_corrector: s.ai_corrector.clone(),
+            offline_corrector: Arc::clone(&s.offline_corrector),
+            last_word: s.last_word_text(ports),
+            ui_fallback: s.ui_fallback,
+        })
+    }
+}
+
+/// Язык проверки: из настроек или по буквам.
+fn spell_language(settings: &Settings, text: &str) -> Language {
+    match settings.spellcheck.language.as_str() {
+        "ru" => Language::Ru,
+        "en" => Language::En,
+        _ => detect_language(text, Language::En),
+    }
+}
+
+/// Окно подтверждения правок `original -> corrected` для фоновой проверки.
+///
+/// `None` — отменено или UI недоступен и правки не применяются.
+fn confirm_from_ctx(
+    ports: &RuntimePorts,
+    ctx: &CheckContext,
+    original: &str,
+    corrected: &str,
+) -> Option<String> {
+    if original == corrected {
+        return None;
+    }
+    let edits = crate::core::textops::compute_edits(original, corrected);
+    let warning = edits.len() >= ctx.settings.ai.max_edits_warning;
+    let confirmed = (ports.confirm_edits)(original, &edits, warning);
+    match confirmed {
+        Some(text) => (text != original).then_some(text),
+        // порт-заглушка (вне Windows): применить всё — консольный режим
+        None if ctx.ui_fallback => Some(corrected.to_string()),
+        None => None,
+    }
+}
+
+/// Выполнить медленное действие в фоне (без лока состояния).
+fn run_deferred_action(state: &Arc<Mutex<RuntimeState>>, ports: &Arc<RuntimePorts>, action: &str) {
+    let Some(ctx) = CheckContext::snapshot(state, ports) else {
+        return;
+    };
+    match action {
+        "check_spelling" => check_spelling_bg(&ctx, ports),
+        "ai_correct" => ai_correct_bg(&ctx, ports),
+        "check_typos" => check_typos_bg(&ctx, ports),
+        other => logging::global().warn(&format!("неизвестное фоновое действие: {other}")),
+    }
+}
+
+/// Запустить медленное действие в фоновом потоке.
+///
+/// Возврат `None` — поток не создался (действие выполнено синхронно как
+/// запасной путь, чтобы не терять его).
+fn spawn_deferred(
+    state: &Arc<Mutex<RuntimeState>>,
+    ports: &Arc<RuntimePorts>,
+    action: String,
+) -> Option<std::thread::JoinHandle<()>> {
+    let bg_state = Arc::clone(state);
+    let bg_ports = Arc::clone(ports);
+    let bg_action = action.clone();
+    match std::thread::Builder::new()
+        .name("pswitch-check".into())
+        .spawn(move || run_deferred_action(&bg_state, &bg_ports, &bg_action))
+    {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            logging::global().warn(&format!(
+                "фон проверки не создан: {err}; выполняю синхронно"
+            ));
+            run_deferred_action(state, ports, &action);
+            None
+        }
+    }
+}
+
+/// Ctrl+Alt+L: онлайн-проверка выделенного текста.
+///
+/// Правки проходят окно подтверждения (этап 5): «исходный — исправленный»,
+/// галочка на каждую. Вне UI (порт-заглушка) — применяется первая подсказка
+/// автоматически, как до этапа 5.
+fn check_spelling_bg(ctx: &CheckContext, ports: &RuntimePorts) {
+    let Some(checker) = &ctx.spellchecker else {
+        logging::global().warn("сервис онлайн-проверки не настроен");
+        return;
+    };
+    let Some(text) = (ports.copy_selection)() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let lang = spell_language(&ctx.settings, &text);
+    match checker.check(&text, lang) {
+        Ok(result) => {
+            let corrected = result.corrected_text();
+            if corrected == text {
+                return;
+            }
+            if let Some(applied) = confirm_from_ctx(ports, ctx, &text, &corrected) {
+                (ports.paste_text)(&applied);
+            }
+        }
+        Err(err) => logging::global().warn(&format!("онлайн-проверка не удалась: {err}")),
+    }
+}
+
+/// Ctrl+Shift+F: AI-коррекция выделенного (или последнего слова).
+///
+/// Жёсткий промпт допускает только орфографию/пунктуацию/явную грамматику;
+/// правки проходят окно подтверждения (этап 5). Запрос к модели может занять
+/// секунды — идёт в фоновом потоке, лок состояния не держится.
+fn ai_correct_bg(ctx: &CheckContext, ports: &RuntimePorts) {
+    let Some(corrector) = ctx.ai_corrector.clone() else {
+        logging::global().warn("AI не настроен");
+        return;
+    };
+    let text = match (ports.copy_selection)() {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => match ctx.last_word.clone() {
+            Some(word) => word,
+            None => {
+                logging::global().warn("ai_correct: текста нет");
+                return;
+            }
+        },
+    };
+    match corrector.check(&text, &ctx.settings.spellcheck.language) {
+        Ok(correction) => {
+            if correction.corrected == text {
+                return;
+            }
+            if correction.too_many_edits {
+                logging::global().warn(&format!(
+                    "AI: слишком много правок ({})",
+                    correction.edits().len()
+                ));
+            }
+            if let Some(applied) = confirm_from_ctx(ports, ctx, &text, &correction.corrected) {
+                (ports.paste_text)(&applied);
+            }
+        }
+        Err(err) => logging::global().warn(&format!("AI-коррекция не удалась: {err}")),
+    }
+}
+
+/// Офлайн-проверка выделенного текста по словарю (без интернета).
+///
+/// Правки проходят окно подтверждения (этап 5); без UI — лучший кандидат
+/// каждого слова, как до этапа 5.
+fn check_typos_bg(ctx: &CheckContext, ports: &RuntimePorts) {
+    let Some(text) = (ports.copy_selection)() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let lang = detect_language(&text, Language::En);
+    let edits = ctx.offline_corrector.check_text(&text, lang);
+    if edits.is_empty() {
+        return;
+    }
+    let corrected = ctx.offline_corrector.apply_text(&text, &edits);
+    if let Some(applied) = confirm_from_ctx(ports, ctx, &text, &corrected) {
+        (ports.paste_text)(&applied);
     }
 }
 
@@ -529,10 +631,10 @@ impl Runtime {
                 settings.autoreplace_enabled,
             ),
             exclusions: Exclusions::default(),
-            offline_corrector: OfflineTypoCorrector::new(
+            offline_corrector: Arc::new(OfflineTypoCorrector::new(
                 FrequencyTables::new(),
                 SpellingConfig::default(),
-            ),
+            )),
             spellchecker: None,
             ai_corrector: None,
             last_word_vks: None,
@@ -751,18 +853,39 @@ impl Runtime {
     }
 
     /// Обработать событие клавиатуры вручную (тесты и диагностика).
-    pub fn handle_event(&self, kind: EventKind, vk: u16, injected: bool, word_vks: Option<&[u16]>) {
-        if let Ok(mut state) = self.state.lock() {
-            state.handle_event(&self.ports, kind, vk, injected, word_vks);
-        }
+    ///
+    /// Возвращает `Some(JoinHandle)` — сработало медленное действие
+    /// (онлайн-проверка/AI/опечатки) и оно ушло в фоновый поток; тесты
+    /// могут дождаться его через `join`.
+    pub fn handle_event(
+        &self,
+        kind: EventKind,
+        vk: u16,
+        injected: bool,
+        word_vks: Option<&[u16]>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let deferred = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut s| s.handle_event(&self.ports, kind, vk, injected, word_vks));
+        deferred.and_then(|action| spawn_deferred(&self.state, &self.ports, action))
     }
 
     /// Выполнить действие по имени (меню трея; хоткеи идут через
     /// `handle_event` → тот же путь).
-    pub fn fire_action(&self, action: &str) {
+    ///
+    /// Медленные действия (онлайн-проверка/AI/опечатки) выполняются
+    /// в фоновом потоке: возвращается `Some(JoinHandle)`. Быстрые
+    /// (конвертация, смена раскладки, шаблоны) — синхронно, `None`.
+    pub fn fire_action(&self, action: &str) -> Option<std::thread::JoinHandle<()>> {
+        if is_slow_action(action) {
+            return spawn_deferred(&self.state, &self.ports, action.to_string());
+        }
         if let Ok(mut state) = self.state.lock() {
             state.fire_action(&self.ports, action);
         }
+        None
     }
 
     // --- запуск хука ---
@@ -779,8 +902,15 @@ impl Runtime {
             let ports = Arc::clone(&self.ports);
             let mut hook =
                 KeyboardHook::new().on_event(move |event: &KeyEvent, word_vks: Option<&[u16]>| {
-                    if let Ok(mut state) = state.lock() {
-                        state.handle_event(&ports, event.kind, event.vk, event.injected, word_vks);
+                    // медленные действия возвращаются из handle_event и
+                    // выполняются в фоновом потоке: колбэк хука обязан
+                    // завершиться быстро (LowLevelHooksTimeout), иначе
+                    // Windows перестаёт звать хук (задача 30)
+                    let deferred = state.lock().ok().and_then(|mut s| {
+                        s.handle_event(&ports, event.kind, event.vk, event.injected, word_vks)
+                    });
+                    if let Some(action) = deferred {
+                        spawn_deferred(&state, &ports, action);
                     }
                 });
             hook.start()?;
