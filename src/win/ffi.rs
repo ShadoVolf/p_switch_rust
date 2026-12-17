@@ -124,6 +124,21 @@ pub struct ICONINFO {
     pub hbmColor: HANDLE,
 }
 
+/// Контекст фокуса GUI-потока (`GetGUIThreadInfo`, win/focus.rs).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GUITHREADINFO {
+    pub cbSize: DWORD,
+    pub flags: DWORD,
+    pub hwndActive: HWND,
+    pub hwndFocus: HWND,
+    pub hwndCapture: HWND,
+    pub hwndMenuOwner: HWND,
+    pub hwndMoveSize: HWND,
+    pub hwndCaret: HWND,
+    pub rcCaret: RECT,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct NOTIFYICONDATAW {
@@ -450,8 +465,16 @@ unsafe extern "system" {
     pub fn GetClipboardData(uFormat: UINT) -> HANDLE;
     pub fn SetClipboardData(uFormat: UINT, hMem: HANDLE) -> HANDLE;
     pub fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
+    /// Перечислить форматы открытого буфера (0 — начать заново).
+    pub fn EnumClipboardFormats(format: UINT) -> UINT;
     pub fn GetWindowThreadProcessId(hWnd: HWND, lpdwProcessId: *mut DWORD) -> DWORD;
     pub fn GetKeyboardLayout(idThread: DWORD) -> HKL;
+    /// Синхронное состояние клавиши (тумблеры: CapsLock/NumLock).
+    pub fn GetKeyState(nVirtKey: i32) -> i16;
+    /// Асинхронное (физическое) состояние клавиши, старший бит — зажата.
+    pub fn GetAsyncKeyState(nVirtKey: i32) -> i16;
+    /// Контекст фокуса/каретки GUI-потока (win/focus.rs).
+    pub fn GetGUIThreadInfo(idThread: DWORD, lpgui: *mut GUITHREADINFO) -> BOOL;
     pub fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HANDLE;
     pub fn DestroyIcon(hIcon: HANDLE) -> BOOL;
     pub fn CreatePopupMenu() -> HANDLE; // HMENU

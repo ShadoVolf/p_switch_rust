@@ -58,6 +58,13 @@ impl ReplacementSession {
 /// Глобальная активная сессия — хук может отменить её при реальном вводе.
 static ACTIVE: Mutex<Option<Arc<ReplacementSession>>> = Mutex::new(None);
 
+/// Серийный замок замен: две параллельные замены (автозамена по пробелу и
+/// Pause-конвертация) не должны вперемешку отправлять SendInput в
+/// input-поток — иначе в очереди перемешиваются Backspace двух разных слов
+/// (Python-баг #35).
+#[cfg(windows)]
+static REPLACE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Активная сессия замены (если идёт).
 pub fn get_active_replacement() -> Option<Arc<ReplacementSession>> {
     ACTIVE.lock().ok().and_then(|active| active.clone())
@@ -70,13 +77,33 @@ pub fn cancel_active_replacement() {
     }
 }
 
-// --- Windows: SendInput ---
+/// Физически зажатые пользовательские модификаторы.
+#[cfg(windows)]
+const USER_MODIFIER_VKS: &[u16] = &[
+    crate::win::keyboard_hook::VK_SHIFT,
+    crate::win::keyboard_hook::VK_LSHIFT,
+    crate::win::keyboard_hook::VK_RSHIFT,
+    crate::win::keyboard_hook::VK_CONTROL,
+    crate::win::keyboard_hook::VK_LCONTROL,
+    crate::win::keyboard_hook::VK_RCONTROL,
+    crate::win::keyboard_hook::VK_MENU,
+    crate::win::keyboard_hook::VK_LMENU,
+    crate::win::keyboard_hook::VK_RMENU,
+    VK_LWIN,
+    VK_RWIN,
+];
 
+/// Win-клавиши (в core/hotkeys — VK-таблицы хоткеев).
+#[cfg(windows)]
+const VK_LWIN: u16 = 0x5B;
+#[cfg(windows)]
+const VK_RWIN: u16 = 0x5C;
+
+// --- Windows: SendInput ---
 #[cfg(windows)]
 mod win_impl {
     use super::INJECTED_MARKER;
     use crate::win::ffi::*;
-    use std::sync::Arc;
 
     const VK_BACK: u16 = 0x08;
 
@@ -161,19 +188,100 @@ mod win_impl {
         }
         send(&events)
     }
+}
 
-    /// Стереть `char_count` символов и напечатать `new_text`.
-    ///
-    /// Возвращает `true`, если замена дошла до конца без отмены живым вводом.
-    /// `delay_ms` — пауза между backspace-блоком и печатью (обычно 0).
-    pub(super) fn replace_word_impl(
-        session: Arc<super::ReplacementSession>,
-        char_count: usize,
-        new_text: &str,
-        delay_ms: u64,
-    ) -> bool {
+#[cfg(windows)]
+pub use win_impl::{send_backspaces, send_combo, send_unicode, send_vk};
+
+/// Клавиша зажата физически прямо сейчас (`GetAsyncKeyState`, старший бит).
+#[cfg(windows)]
+fn modifier_physically_down(vk: u16) -> bool {
+    unsafe { (crate::win::ffi::GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0 }
+}
+
+/// Отпустить физически зажатые модификаторы; вернуть список отпущенных.
+///
+/// Синтетические Ctrl+C/Ctrl+V обязаны уходить без пользовательских
+/// модификаторов: Shift+Pause при зажатом Shift даёт приложению
+/// Ctrl+Shift+C (в браузерах — DevTools, копирования нет; в Outlook —
+/// «копировать формат»), Ctrl+V превращается в Ctrl+Shift+V — выделение
+/// не заменяется, «текст пропадает». Отпущенные события — инжектированные
+/// (наш хук их игнорирует), восстановление — в [`restore_user_modifiers`].
+#[cfg(windows)]
+pub fn release_user_modifiers() -> Vec<u16> {
+    let mut released = Vec::new();
+    for &vk in USER_MODIFIER_VKS {
+        if modifier_physically_down(vk) {
+            send_vk(vk, true, vk == VK_LWIN || vk == VK_RWIN);
+            released.push(vk);
+        }
+    }
+    released
+}
+
+/// Вернуть отпущенные [`release_user_modifiers`] модификаторы.
+///
+/// Возвращаются только те, что всё ещё зажаты физически: если пользователь
+/// успел отпустить Shift во время копирования, синтетический Shift-down
+/// не отправляется — иначе модификатор «залип» бы до следующего нажатия.
+#[cfg(windows)]
+pub fn restore_user_modifiers(released: &[u16]) {
+    for &vk in released {
+        if modifier_physically_down(vk) {
+            send_vk(vk, false, vk == VK_LWIN || vk == VK_RWIN);
+        }
+    }
+}
+
+/// Стереть `char_count` символов и напечатать `new_text`.
+///
+/// Возвращает `true`, если замена дошла до конца без отмены живым вводом.
+/// `delay_ms` — пауза между backspace-блоком и печатью (обычно 0).
+/// `expected_focus` — контекст фокуса в момент триггера (пробел/хоткей):
+/// перед стиранием проверяется, что фокус и каретка не ушли (клик мышью
+/// в другое поле между триггером и фоновым исполнением — иначе Backspace
+/// стирали бы чужой текст, «отскоки» в Outlook 2016). `None` — проверка
+/// выключена (контекст недоступен).
+///
+/// Выполняется в фоновом потоке (никогда — в колбэке LL-хука): SendInput
+/// из потока хука блокирует ввод всей системы, пока инжектированные события
+/// не пройдут цепочку хуков, включая наш же занятый колбэк. Параллельные
+/// замены сериализуются (`REPLACE_LOCK`). Отмена проверяется ДО отправки
+/// Backspace: сессия, пережившая очередь уже отменённой, обязана уйти
+/// молча — иначе она стирала бы свежий ввод пользователя. Новая сессия
+/// вытесняет предыдущую: её отменяет, чтобы «призрак» не продолжал печатать
+/// своё слово поверх чужого.
+#[cfg(windows)]
+pub fn replace_word(
+    char_count: usize,
+    new_text: &str,
+    delay_ms: u64,
+    expected_focus: Option<crate::win::focus::FocusContext>,
+) -> bool {
+    use crate::win::focus::{focus_matches, get_focus_context};
+
+    let session = Arc::new(ReplacementSession::new(char_count, new_text));
+    if let Ok(mut active) = ACTIVE.lock() {
+        if let Some(prev) = active.as_ref() {
+            if !Arc::ptr_eq(prev, &session) {
+                prev.cancel(); // вытеснена: слово уже неактуально
+            }
+        }
+        *active = Some(Arc::clone(&session));
+    }
+    let result = REPLACE_LOCK.lock().ok().map(|_guard| {
+        if session.is_cancelled() {
+            return false;
+        }
+        if !focus_matches(expected_focus, get_focus_context()) {
+            // между триггером и стиранием пользователь увёл фокус
+            // (клик в другое поле/окно): Backspace попали бы в новое
+            // место — слово остаётся как набрано, замена молча отменяется
+            crate::core::logging::global().debug("замена отменена: фокус ушёл после триггера");
+            return false;
+        }
         if char_count > 0 {
-            send_backspaces(char_count);
+            win_impl::send_backspaces(char_count);
         }
         if session.is_cancelled() {
             return false;
@@ -184,26 +292,9 @@ mod win_impl {
         if session.is_cancelled() {
             return false;
         }
-        send_unicode(new_text);
+        win_impl::send_unicode(new_text);
         !session.is_cancelled()
-    }
-}
-
-#[cfg(windows)]
-pub use win_impl::{send_backspaces, send_combo, send_unicode, send_vk};
-
-/// Стереть `char_count` символов и напечатать `new_text`.
-///
-/// Возвращает `true`, если замена дошла до конца без отмены живым вводом.
-/// `delay_ms` — пауза между backspace-блоком и печатью (обычно 0).
-/// Доступно только на Windows.
-#[cfg(windows)]
-pub fn replace_word(char_count: usize, new_text: &str, delay_ms: u64) -> bool {
-    let session = Arc::new(ReplacementSession::new(char_count, new_text));
-    if let Ok(mut active) = ACTIVE.lock() {
-        *active = Some(Arc::clone(&session));
-    }
-    let result = win_impl::replace_word_impl(Arc::clone(&session), char_count, new_text, delay_ms);
+    });
     if let Ok(mut active) = ACTIVE.lock() {
         if active
             .as_ref()
@@ -212,7 +303,7 @@ pub fn replace_word(char_count: usize, new_text: &str, delay_ms: u64) -> bool {
             *active = None;
         }
     }
-    result
+    result.unwrap_or(false)
 }
 
 #[cfg(test)]

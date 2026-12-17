@@ -216,6 +216,15 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
     {
         use std::sync::Arc;
 
+        // журнал дублируется в файл (%APPDATA%\P_Switcher\pswitch.log):
+        // в GUI-режиме stderr — NUL, без файла падения/отмены замен и
+        // проблемы окон не диагностировать (содержимое текстов не пишется)
+        let mut log_path = pswitcher::core::settings::default_settings_path();
+        log_path.set_file_name("pswitch.log");
+        if let Err(err) = pswitcher::core::logging::global().to_file(&log_path) {
+            eprintln!("pswitcher: файл журнала недоступен: {err}");
+        }
+
         let no_ui = args.iter().any(|a| a == "--no-ui");
         let settings_path = if args.iter().any(|a| a == "--default-settings") {
             None // не сохранять ничего на диск

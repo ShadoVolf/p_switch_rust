@@ -246,16 +246,35 @@ impl<T: DialogImpl> DialogRunner<T> {
             );
             if hwnd.is_null() {
                 // окно не создалось: снять состояние (иначе цикл не завершится
-                // чисто) и вернуть «отмену»
+                // чисто) и вернуть «отмену»; причина — в журнал
+                let err = GetLastError();
+                crate::core::logging::global().warn(&format!(
+                    "окно {:?} не создано: GetLastError={err}",
+                    T::CLASS
+                ));
                 STATE.with(|s| *s.borrow_mut() = None);
                 return self.state.result();
             }
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd); // немедленная отрисовка, без ожидания WM_PAINT
+            // окно открыто из потока трея/фоновой проверки: без явного
+            // перевода фокуса оно может остаться без ввода (фоновая замена
+            // «пытается открыться и закрывается» выглядела так же); окно
+            // процесса в foreground — перевод фокуса разрешён
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
+            crate::core::logging::global().debug(&format!("окно {:?} открыто", T::CLASS));
             let mut msg = MSG::default();
             loop {
                 let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
                 if r <= 0 {
+                    // -1 — ошибка очереди сообщений (не WM_QUIT): причина —
+                    // в журнал; раньше цикл молча рвался, окно закрывалось
+                    if r < 0 {
+                        let err = GetLastError();
+                        crate::core::logging::global()
+                            .warn(&format!("GetMessage окна {:?}: ошибка {err}", T::CLASS));
+                    }
                     break; // WM_QUIT/ошибка: относится только к потоку диалога
                 }
                 let dialog_closed = STATE.with(|s| s.borrow().as_ref().is_none());

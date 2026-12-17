@@ -17,6 +17,7 @@ pub mod dialogs;
 pub mod dpapi;
 #[cfg(windows)]
 pub mod ffi;
+pub mod focus;
 pub mod http;
 pub mod keyboard_hook;
 pub mod layout_switch;

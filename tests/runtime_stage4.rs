@@ -3,11 +3,14 @@
 //! Транспорт и AI-корректор подменяются фейками; RuntimeState собирает
 //! spellchecker из настроек, поэтому проверяем и сборку, и действия.
 
-use pswitcher::core::hotkeys::{EventKind, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_PAUSE, VK_SPACE};
+use pswitcher::core::hotkeys::{
+    EventKind, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_PAUSE, VK_RCONTROL, VK_SPACE,
+};
 use pswitcher::core::http::{Headers, HttpError, HttpTransport, Request, Response};
 use pswitcher::core::layout::Language;
 use pswitcher::core::settings::{AiProfileSettings, Settings};
 use pswitcher::runtime::{Runtime, RuntimePorts};
+use pswitcher::win::keyboard_hook::WordChunk;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -47,7 +50,7 @@ fn fake_ports(f: &Fake) -> RuntimePorts {
         },
         replace_word: {
             let f = clone(f);
-            Box::new(move |c, t| {
+            Box::new(move |c, t, _focus| {
                 f.lock().unwrap().replaced.push((c, t.to_string()));
                 true
             })
@@ -119,24 +122,47 @@ fn ok_json(body: &str) -> Result<Response, HttpError> {
 /// Нажать Ctrl+Alt+<клавишу>; вернуть фоновый поток, если сработало
 /// медленное действие (задача 30: проверки идут в фоне, тесты ждут join).
 fn press_ctrl_alt(runtime: &Runtime, key_vk: u16) -> Option<JoinHandle<()>> {
-    runtime.handle_event(EventKind::Down, VK_LCONTROL, false, None);
-    runtime.handle_event(EventKind::Down, VK_LMENU, false, None);
-    let bg = runtime.handle_event(EventKind::Down, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, VK_LMENU, false, None);
-    runtime.handle_event(EventKind::Up, VK_LCONTROL, false, None);
+    ev(runtime, EventKind::Down, VK_LCONTROL, None);
+    ev(runtime, EventKind::Down, VK_LMENU, None);
+    let bg = ev_handle(runtime, EventKind::Down, key_vk, None);
+    ev(runtime, EventKind::Up, key_vk, None);
+    ev(runtime, EventKind::Up, VK_LMENU, None);
+    ev(runtime, EventKind::Up, VK_LCONTROL, None);
     bg
 }
 
 /// Нажать Ctrl+Shift+<клавишу> (то же — с фоновым потоком).
 fn press_ctrl_shift(runtime: &Runtime, key_vk: u16) -> Option<JoinHandle<()>> {
-    runtime.handle_event(EventKind::Down, VK_LCONTROL, false, None);
-    runtime.handle_event(EventKind::Down, VK_LSHIFT, false, None);
-    let bg = runtime.handle_event(EventKind::Down, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, key_vk, false, None);
-    runtime.handle_event(EventKind::Up, VK_LSHIFT, false, None);
-    runtime.handle_event(EventKind::Up, VK_LCONTROL, false, None);
+    ev(runtime, EventKind::Down, VK_LCONTROL, None);
+    ev(runtime, EventKind::Down, VK_LSHIFT, None);
+    let bg = ev_handle(runtime, EventKind::Down, key_vk, None);
+    ev(runtime, EventKind::Up, key_vk, None);
+    ev(runtime, EventKind::Up, VK_LSHIFT, None);
+    ev(runtime, EventKind::Up, VK_LCONTROL, None);
     bg
+}
+
+/// Событие без слова: фоновое действие, если есть, дожидается.
+fn ev(runtime: &Runtime, kind: EventKind, vk: u16, word: Option<WordChunk>) -> bool {
+    let outcome = runtime.handle_event(kind, vk, false, word.as_ref(), None);
+    if let Some(handle) = outcome.handle {
+        handle
+            .join()
+            .expect("фоновое действие не должно паниковать");
+    }
+    outcome.swallow
+}
+
+/// Событие без ожидания фонового действия (хэндл возвращается наружу).
+fn ev_handle(
+    runtime: &Runtime,
+    kind: EventKind,
+    vk: u16,
+    word: Option<WordChunk>,
+) -> Option<JoinHandle<()>> {
+    runtime
+        .handle_event(kind, vk, false, word.as_ref(), None)
+        .handle
 }
 
 /// Дождаться фонового действия.
@@ -253,14 +279,18 @@ fn ai_correct_falls_back_to_last_word() {
     // набрать «ghbdtn» и завершить словом (Enter — breaker)
     for c in "ghbdtn".chars() {
         let vk = c.to_ascii_uppercase() as u16;
-        runtime.handle_event(EventKind::Down, vk, false, None);
-        runtime.handle_event(EventKind::Up, vk, false, None);
+        ev(&runtime, EventKind::Down, vk, None);
+        ev(&runtime, EventKind::Up, vk, None);
     }
-    let vks: Vec<u16> = "ghbdtn"
-        .chars()
-        .map(|c| c.to_ascii_uppercase() as u16)
-        .collect();
-    runtime.handle_event(EventKind::Down, VK_PAUSE, false, Some(&vks));
+    let chunk = WordChunk {
+        vks: "ghbdtn"
+            .chars()
+            .map(|c| c.to_ascii_uppercase() as u16)
+            .collect(),
+        uppers: vec![false; 6],
+    };
+    // Pause — отложенное действие: дожидаемся, чтобы last_word съелось
+    join_bg(ev_handle(&runtime, EventKind::Down, VK_PAUSE, Some(chunk)));
     // Ctrl+Shift+F: выделения нет, но last_word есть; запрос упадёт
     // (нет сети в тестах), главное — не паника и нет вставки
     join_bg(press_ctrl_shift(&runtime, b'F' as u16));
@@ -412,8 +442,9 @@ fn deferred_check_does_not_hold_state_lock() {
 }
 
 #[test]
-fn handle_event_defers_slow_and_runs_fast_inline() {
-    // медленное действие уходит в фон (Some(handle)), быстрое — синхронно (None)
+fn handle_event_defers_slow_and_fast_inline() {
+    // отложенные действия (проверки, Pause-конвертация) уходят в фон,
+    // быстрые (смена раскладки) выполняются синхронно
     let f = fake();
     f.lock().unwrap().copied.push(None); // без выделения — проверка тихо завершится
     let settings = Settings {
@@ -430,9 +461,17 @@ fn handle_event_defers_slow_and_runs_fast_inline() {
     assert!(bg.is_some(), "check_typos должен уйти в фон");
     join_bg(bg);
 
-    // Pause (конвертация последнего слова) — быстрое, синхронное
-    let fast = runtime.handle_event(EventKind::Down, VK_PAUSE, false, None);
+    // Pause (конвертация последнего слова) — тоже отложенное: SendInput
+    // запрещён в колбэке хука (задача 33)
+    let pause = ev_handle(&runtime, EventKind::Down, VK_PAUSE, None);
+    assert!(pause.is_some(), "Pause-конвертация уходит в фон");
+    join_bg(pause);
+
+    // правый Ctrl (смена раскладки) — быстрое, синхронное
+    let fast = ev_handle(&runtime, EventKind::Down, VK_RCONTROL, None);
     assert!(fast.is_none(), "быстрые действия выполняются синхронно");
+    let fast = ev_handle(&runtime, EventKind::Up, VK_RCONTROL, None);
+    assert!(fast.is_none());
 }
 
 #[test]
@@ -481,13 +520,18 @@ fn autoreplace_still_works_alongside_stage4() {
     let runtime = Runtime::new(Settings::default(), fake_ports(&f), None);
     for c in "ghbdtn".chars() {
         let vk = c.to_ascii_uppercase() as u16;
-        runtime.handle_event(EventKind::Down, vk, false, None);
-        runtime.handle_event(EventKind::Up, vk, false, None);
+        ev(&runtime, EventKind::Down, vk, None);
+        ev(&runtime, EventKind::Up, vk, None);
     }
-    let vks: Vec<u16> = "ghbdtn"
-        .chars()
-        .map(|c| c.to_ascii_uppercase() as u16)
-        .collect();
-    runtime.handle_event(EventKind::Down, VK_SPACE, false, Some(&vks));
-    assert_eq!(f.lock().unwrap().replaced, vec![(7, "привет ".to_string())]);
+    let chunk = WordChunk {
+        vks: "ghbdtn"
+            .chars()
+            .map(|c| c.to_ascii_uppercase() as u16)
+            .collect(),
+        uppers: vec![false; 6],
+    };
+    // пробел-инициатор проглотён (задача 33): стирается ровно слово
+    assert!(ev(&runtime, EventKind::Down, VK_SPACE, Some(chunk)));
+    join_bg(ev_handle(&runtime, EventKind::Up, VK_SPACE, None));
+    assert_eq!(f.lock().unwrap().replaced, vec![(6, "привет ".to_string())]);
 }
