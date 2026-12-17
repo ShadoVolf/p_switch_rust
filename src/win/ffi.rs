@@ -405,6 +405,7 @@ unsafe extern "system" {
         lpParam: *mut c_void,
     ) -> HWND;
     pub fn DestroyWindow(hWnd: HWND) -> BOOL;
+    pub fn FindWindowW(lpClassName: LPCWSTR, lpWindowName: LPCWSTR) -> HWND;
     pub fn ShowWindow(hWnd: HWND, nCmdShow: i32) -> BOOL;
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn SetWindowTextW(hWnd: HWND, lpString: LPCWSTR) -> BOOL;

@@ -505,7 +505,10 @@ pub struct Runtime {
     state: Arc<Mutex<RuntimeState>>,
     ports: Arc<RuntimePorts>,
     settings_path: Option<PathBuf>,
-    hook: Option<KeyboardHook>,
+    /// Хук за мьютексом: [`Runtime::stop`] работает по `&self` — на выходе
+    /// не нужно вытаскивать владение из `Arc` (поток опроса и окна-диалоги
+    /// держат свои клоны Arc до самого конца процесса).
+    hook: std::sync::Mutex<Option<KeyboardHook>>,
 }
 
 impl Runtime {
@@ -542,7 +545,7 @@ impl Runtime {
             state: Arc::new(Mutex::new(state)),
             ports: Arc::new(ports),
             settings_path,
-            hook: None,
+            hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -781,7 +784,9 @@ impl Runtime {
                     }
                 });
             hook.start()?;
-            self.hook = Some(hook);
+            if let Ok(mut hook_slot) = self.hook.lock() {
+                *hook_slot = Some(hook);
+            }
             Ok(())
         }
         #[cfg(not(windows))]
@@ -793,14 +798,22 @@ impl Runtime {
         }
     }
 
-    /// Остановить хук.
-    pub fn stop(&mut self) {
-        self.hook = None; // Drop хука корректно снимает его
+    /// Остановить хук (безопасно вызывать и без запуска). Работает по `&self`:
+    /// `Arc<Runtime>` может одновременно держать окно буфера обмена, и
+    /// вытаскивать владение на выходе (try_unwrap) нельзя.
+    pub fn stop(&self) {
+        if let Ok(mut hook_slot) = self.hook.lock() {
+            // Drop KeyboardHook корректно снимает низкоуровневый хук
+            *hook_slot = None;
+        }
     }
 
     /// Хук запущен?
     pub fn is_running(&self) -> bool {
-        self.hook.as_ref().is_some_and(|h| h.is_running())
+        self.hook
+            .lock()
+            .map(|h| h.as_ref().is_some_and(|hook| hook.is_running()))
+            .unwrap_or(false)
     }
 }
 

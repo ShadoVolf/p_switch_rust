@@ -243,21 +243,29 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         pswitcher::runtime::set_ui_fallback(false);
         println!("pswitch: запущено (трей; «Выход» в меню — остановка)");
 
-        // Runtime за Arc: поток опроса буфера обращается к нему параллельно
-        // циклу трея; трей крутится в главном потоке.
+        // Трей за Arc: поток опроса буфера обращается к нему параллельно
+        // циклу трея; трей крутится в главном потоке. Поток опроса держит
+        // только Weak: главный Arc освобождается на выходе без try_unwrap
+        // (раньше try_unwrap падал: поток опроса держал свою Arc вечно).
         let runtime = Arc::new(runtime);
 
         // --- опрос буфера обмена (история копирований) ---
         {
-            let runtime = Arc::clone(&runtime);
+            let runtime = Arc::downgrade(&runtime);
             std::thread::Builder::new()
                 .name("pswitch-clipboard-poll".into())
                 .spawn(move || {
                     loop {
+                        // Weak: когда главный Arc освобождён (выход), поток
+                        // завершается сам и не держит Runtime
+                        let Some(runtime) = runtime.upgrade() else {
+                            break;
+                        };
                         let ms = runtime.settings().clipboard.poll_interval_ms;
                         if runtime.settings().clipboard.history_enabled {
                             runtime.record_clipboard();
                         }
+                        drop(runtime);
                         std::thread::sleep(std::time::Duration::from_millis(u64::from(
                             ms.max(250),
                         )));
@@ -291,10 +299,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         };
         let _quit = pswitcher::win::tray::Tray::run(sources, 700);
 
-        // аккуратная остановка: остановить опрос (поток завершится сам,
-        // это демон-опрос), снять хук
-        let runtime = Arc::try_unwrap(runtime).ok();
-        let mut runtime = runtime.expect("runtime освободился после трея");
+        // аккуратная остановка: снять хук и отпустить значок; фоновые потоки
+        // (опрос буфера, отложенные проверки) завершаются сами при выходе
+        // процесса — Runtime::stop больше не требует владения (задача 30)
         runtime.stop();
         println!("pswitch: остановлено");
         Ok(())
@@ -303,7 +310,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
 /// Действия меню трея (только Windows).
 #[cfg(windows)]
-fn tray_action(runtime: &pswitcher::runtime::Runtime, action: &str) {
+fn tray_action(runtime: &std::sync::Arc<pswitcher::runtime::Runtime>, action: &str) {
     match action {
         "tray:toggle_autoreplace" => {
             let mut settings = runtime.settings();
@@ -316,18 +323,25 @@ fn tray_action(runtime: &pswitcher::runtime::Runtime, action: &str) {
             }
         }
         "tray:settings" => {
-            // окно настроек (задача 16): вернуть изменённые — применить
-            if let Some(new_settings) = pswitcher::win::dialogs::edit_settings(&runtime.settings())
-            {
-                runtime.apply_settings(new_settings);
-            }
+            // окно настроек (задача 16) — в выделенном потоке: трей не блокируется,
+            // применяем изменённые настройки после «Сохранить» (задача 29)
+            let runtime = std::sync::Arc::clone(runtime);
+            let _opened = pswitcher::win::dialogs::edit_settings_detached(
+                &runtime.settings(),
+                move |new_settings| runtime.apply_settings(new_settings),
+            );
+            // повторный клик, пока окно открыто, игнорируется
         }
         "tray:clipboard" => {
-            // окно буфера обмена и шаблонов (задача 18)
-            pswitcher::win::dialogs::clipboard_window(runtime);
+            // окно буфера обмена и шаблонов (задача 18) — в выделенном потоке;
+            // Arc держит Runtime живым на время работы окна (задача 29)
+            let _opened =
+                pswitcher::win::dialogs::clipboard_window_detached(std::sync::Arc::clone(runtime));
         }
         // действия ядра (как хоткеи): конвертация, смена раскладки, проверки
-        _ => runtime.fire_action(action),
+        _ => {
+            runtime.fire_action(action);
+        }
     }
 }
 

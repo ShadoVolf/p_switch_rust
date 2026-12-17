@@ -20,25 +20,77 @@ use crate::core::settings::Settings;
 use crate::ui::ConfirmationModel;
 use crate::win::ffi::*;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Диалог подтверждения правок: вернуть текст с отмеченными правками.
 ///
 /// `None` — пользователь отменил («Оставить как есть»). Окно модальное;
 /// сигнатура повторяет `PySide6`-версию P_Switcher (original, edits, warning).
+///
+/// Диалог всегда открывается в выделенном потоке: вызывающий (поток фоновой
+/// проверки) блокируется до ответа, но ни хук, ни трей не крутят вложенный
+/// цикл сообщений.
 pub fn confirm_edits(model: &ConfirmationModel) -> Option<String> {
-    let runner = DialogRunner::new(ConfirmDialog::new(model));
-    runner.run()
+    // сериализация: второе окно подтверждения ждёт закрытия первого, а не
+    // открывается поверх (фоновые проверки идут в своих потоках)
+    static SERIAL: Mutex<()> = Mutex::new(());
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let model = model.clone();
+    run_dialog_blocking(move || DialogRunner::new(ConfirmDialog::new(&model)).run()).flatten()
 }
 
-/// Окно настроек: показать текущие, вернуть изменённые.
+/// Окно настроек: показать текущие, вернуть изменённые (блокирующий вариант —
+/// тесты и диагностика; трей использует [`edit_settings_detached`]).
 ///
 /// `None` — отмена. Разделы (вкладки по вертикали, единый скролл):
 /// автозамена, горячие клавиши, онлайн-проверка, AI-подключения,
 /// исключения, словари, шаблоны, буфер обмена.
 pub fn edit_settings(settings: &Settings) -> Option<Settings> {
-    let runner = DialogRunner::new(SettingsDialog::new(settings));
-    runner.run()
+    let settings = settings.clone();
+    run_dialog_blocking(move || DialogRunner::new(SettingsDialog::new(&settings)).run()).flatten()
+}
+
+/// Открыть окно настроек в выделенном потоке, не блокируя вызывающего (трей).
+///
+/// Повторное открытие, пока окно живо, игнорируется (возврат `false`) —
+/// второе окно того же класса не создаётся. По кнопке «Сохранить» в потоке
+/// окна вызывается `on_saved` с новыми настройками (применять их —
+/// решение вызывающего, обычно `runtime.apply_settings`).
+///
+/// Раньше цикл сообщений окна крутился в потоке трея внутри обработчика
+/// меню: любая задержка/паника там замораживала или убивала трей, а вызов
+/// `runtime.settings()` перед окном блокировался навсегда, если мьютекс
+/// состояния держала фоновая проверка, — «программа падает, экран настроек
+/// не появляется». Теперь окно живёт своей нитью и трей остаётся живым.
+pub fn edit_settings_detached(
+    settings: &Settings,
+    on_saved: impl FnOnce(Settings) + Send + 'static,
+) -> bool {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if !take_slot(&OPEN) {
+        return false; // окно уже открыто
+    }
+    let settings = settings.clone();
+    let spawned = std::thread::Builder::new()
+        .name("pswitch-settings".into())
+        .spawn(move || {
+            let _slot = SlotGuard(&OPEN);
+            let out = DialogRunner::new(SettingsDialog::new(&settings)).run();
+            if let Some(new) = out {
+                on_saved(new);
+            }
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(_) => {
+            OPEN.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 /// Окно буфера обмена и шаблонов (задача 18): история копирований
@@ -46,11 +98,89 @@ pub fn edit_settings(settings: &Settings) -> Option<Settings> {
 ///
 /// Вставка записи — через runtime (буфер + Ctrl+V). Список перечитывается
 /// кнопкой «Обновить» (перестроение снаружи message loop, как в P_Switcher).
+/// Блокирующий вариант — тесты и диагностика; трей использует
+/// [`clipboard_window_detached`].
 pub fn clipboard_window(runtime: &crate::runtime::Runtime) {
-    clipboard_window_with_runtime(runtime);
+    unsafe { set_clipboard_runtime(runtime as *const _) };
+    let _bridge = ClipBridgeGuard;
+    DialogRunner::new(ClipboardDialog::new(runtime)).run();
+}
+
+/// Открыть окно буфера обмена в выделенном потоке, не блокируя трей.
+///
+/// `Arc<Runtime>` переносится в поток окна и держит его живым всё время
+/// работы окна: указатель моста `CLIPBOARD_RUNTIME` валиден, пока поток
+/// существует (мост снимается строго раньше освобождения `Arc`).
+/// Повторное открытие, пока окно живо, игнорируется (возврат `false`).
+pub fn clipboard_window_detached(runtime: std::sync::Arc<crate::runtime::Runtime>) -> bool {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if !take_slot(&OPEN) {
+        return false; // окно уже открыто
+    }
+    let spawned = std::thread::Builder::new()
+        .name("pswitch-clipboard".into())
+        .spawn(move || {
+            let _slot = SlotGuard(&OPEN);
+            let runtime: &crate::runtime::Runtime = runtime.as_ref();
+            unsafe { set_clipboard_runtime(runtime as *const _) };
+            // порядок разрушения (обратный объявлению): мост -> слот -> Arc
+            let _bridge = ClipBridgeGuard;
+            DialogRunner::new(ClipboardDialog::new(runtime)).run();
+        });
+    match spawned {
+        Ok(_) => true,
+        Err(_) => {
+            OPEN.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 // --- инфраструктура диалогов ---
+
+/// Выполнить диалог в выделенном потоке и дождаться результата.
+///
+/// `None` — поток диалога не смог стартовать или погиб (паника вне wnd_proc):
+/// трактуется как «отмена», процесс продолжает жить.
+fn run_dialog_blocking<R: Send + 'static>(run: impl FnOnce() -> R + Send + 'static) -> Option<R> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("pswitch-dialog".into())
+        .spawn(move || {
+            let _ = tx.send(run());
+        });
+    match spawned {
+        Ok(handle) => {
+            let _ = handle.join();
+            rx.recv().ok()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Занять слот «окно этого класса уже открыто»: `false` — окно есть.
+fn take_slot(slot: &AtomicBool) -> bool {
+    !slot.swap(true, Ordering::AcqRel)
+}
+
+/// Возвращает слот при выходе из потока окна (в том числе при панике).
+struct SlotGuard(&'static AtomicBool);
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Снимает мост runtime при выходе из потока окна буфера (и при панике):
+/// указатель `CLIPBOARD_RUNTIME` не должен пережить `Arc<Runtime>`.
+struct ClipBridgeGuard;
+impl Drop for ClipBridgeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = CLIPBOARD_RUNTIME.lock() {
+            *slot = None;
+        }
+    }
+}
 
 /// Общий каркас модального диалога: класс + окно + message loop.
 struct DialogRunner<T> {
@@ -121,22 +251,30 @@ impl<T: DialogImpl> DialogRunner<T> {
                 return self.state.result();
             }
             ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd); // немедленная отрисовка, без ожидания WM_PAINT
             let mut msg = MSG::default();
             loop {
                 let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
                 if r <= 0 {
-                    break; // WM_QUIT (не от диалога — например, «Выход» в трее) или ошибка
+                    break; // WM_QUIT/ошибка: относится только к потоку диалога
                 }
-                if STATE.with(|s| s.borrow().as_ref().is_none()) {
-                    break; // диалог закрыт
-                }
+                let dialog_closed = STATE.with(|s| s.borrow().as_ref().is_none());
                 TranslateMessage(&msg);
+                // доставляем сообщение ДАЖЕ если диалог уже закрыт: раньше
+                // уже извлечённое сообщение терялось (например, WM_TIMER)
                 DispatchMessageW(&msg);
-                if IsWindow(hwnd) == 0 {
+                if dialog_closed || IsWindow(hwnd) == 0 {
                     break; // окно разрушено — WM_QUIT от диалога не публикуем:
                     // попавший в очередь WM_QUIT остановил бы и трей
                 }
             }
+            // гарантированная уборка на любом пути выхода (в т.ч. WM_QUIT):
+            // разрушить окно и снять состояние, иначе TLS останется с указателем
+            // на умерший стек DialogRunner
+            if IsWindow(hwnd) != 0 {
+                DestroyWindow(hwnd); // WM_DESTROY снимет STATE
+            }
+            STATE.with(|s| *s.borrow_mut() = None);
             self.state.result()
         }
     }
@@ -174,18 +312,18 @@ trait DialogImpl: Sized {
     ) -> LRESULT {
         match msg {
             WM_CREATE => {
-                with_state(|s| {
-                    // безопасно: ptr на T жив, пока жив DialogRunner
-                    let inner = s.inner as *mut Self;
-                    unsafe { (*inner).build(hwnd) };
-                });
+                // паника внутри wnd_proc (extern "system") уводит процесс в
+                // abort: перехватываем, пишем в журнал и закрываем окно
+                let ok = guarded(hwnd, "создание контролов", |d: &mut Self| d.build(hwnd));
+                if !ok {
+                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                }
                 0
             }
             WM_COMMAND => {
                 let cmd = (wparam & 0xFFFF) as i32;
-                with_state(|s| {
-                    let inner = s.inner as *mut Self;
-                    unsafe { (*inner).on_command(hwnd, cmd) };
+                guarded(hwnd, "команда диалога", |d: &mut Self| {
+                    d.on_command(hwnd, cmd)
                 });
                 0
             }
@@ -216,6 +354,28 @@ fn with_state<R>(f: impl FnOnce(&mut DialogState) -> R) -> Option<R> {
         let mut guard = s.borrow_mut();
         guard.as_mut().map(|st| f(st))
     })
+}
+
+/// `with_state` + перехват паники: вернуть `false` и закрыть окно, не дав
+/// панике развернуться сквозь `extern "system"` (abort процесса).
+///
+/// Захваченная паника пишется в журнал; RefCell-заимствование освобождается
+/// при unwind, так что состояние остаётся консистентным.
+fn guarded<T>(hwnd: HWND, what: &str, f: impl FnOnce(&mut T)) -> bool {
+    let run = AssertUnwindSafe(|| {
+        with_state(|s| {
+            // безопасно: ptr на T жив, пока жив DialogRunner этого потока
+            f(unsafe { &mut *(s.inner as *mut T) })
+        })
+    });
+    match catch_unwind(run) {
+        Ok(_) => true,
+        Err(_) => {
+            crate::core::logging::global().warn(&format!("паника в диалоге: {what}"));
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            false
+        }
+    }
 }
 
 // --- окно подтверждения правок (задача 17) ---
@@ -1388,17 +1548,6 @@ fn clear_history() {
 
 fn insert_template_by_name(name: &str) {
     with_clipboard_runtime(|r| r.insert_template_by_name(name));
-}
-
-/// Открыть окно с установленным runtime-мостом (для кнопок списка).
-pub(crate) fn clipboard_window_with_runtime(runtime: &crate::runtime::Runtime) {
-    unsafe { set_clipboard_runtime(runtime as *const _) };
-    let runner = DialogRunner::new(ClipboardDialog::new(runtime));
-    runner.run();
-    // мост снят: указатель больше не используется
-    if let Ok(mut slot) = CLIPBOARD_RUNTIME.lock() {
-        *slot = None;
-    }
 }
 
 #[cfg(test)]
