@@ -550,9 +550,22 @@ trait DialogImpl: Sized {
 }
 
 /// Достать состояние диалога в TLS (внутри процедуры).
+///
+/// `try_borrow_mut` вместо `borrow_mut`: edit-контрол, создаваемый с текстом
+/// (или получающий WM_SETTEXT), шлёт родителю EN_CHANGE/EN_UPDATE как
+/// WM_COMMAND СИНХРОННО — прямо посреди WM_CREATE, пока `build()` ещё держит
+/// borrow_mut. Раньше вложенный borrow_mut паниковал «already borrowed»,
+/// guarded перехватывал панику, ставил WM_CLOSE в очередь — и окно настроек
+/// закрывалось само сразу после открытия («мигало и исчезало», ~31 паника
+/// «команда диалога» на каждое открытие по журналу v0.1.9). Вложенная
+/// доставка во время build — шум создания контролов (id 0, on_command его
+/// игнорирует): просто пропускаем обработчик. `None` при пустом STATE —
+/// прежняя семантика (guarded вернёт true, окно не закрывается).
 fn with_state<R>(f: impl FnOnce(&mut DialogState) -> R) -> Option<R> {
     STATE.with(|s| {
-        let mut guard = s.borrow_mut();
+        let Ok(mut guard) = s.try_borrow_mut() else {
+            return None; // вложенный dispatch: обработчик уже занят, пропустить
+        };
         guard.as_mut().map(|st| f(st))
     })
 }
