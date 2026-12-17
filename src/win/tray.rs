@@ -111,7 +111,8 @@ impl Tray {
         let pixels = flag_icon_argb(lang, enabled);
         let new_icon = icon_from_argb(&pixels);
         let mut nid = notify_icon_data(hwnd, new_icon);
-        let tip: Vec<u16> = tray_tooltip(lang, enabled, profile)
+        // подсказка значка: только символы обычной раскладки (задача 31)
+        let tip: Vec<u16> = crate::ui::plain_text(&tray_tooltip(lang, enabled, profile))
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
@@ -179,8 +180,8 @@ fn show_menu(ctx: &mut TrayTls) {
             return;
         }
         for (i, item) in items.iter().enumerate() {
-            let text: Vec<u16> = item
-                .label
+            // метки меню: только символы обычной раскладки (задача 31)
+            let text: Vec<u16> = crate::ui::plain_text(&item.label)
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();

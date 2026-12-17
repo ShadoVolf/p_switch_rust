@@ -214,7 +214,7 @@ impl<T: DialogImpl> DialogRunner<T> {
             };
             RegisterClassW(&wc);
             let (title, w, h) = T::title_size(&self.state);
-            let title16: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+            let title16 = wide_text(&title);
             // центрирование: экран − окно / 2
             let sw = GetSystemMetrics(0); // SM_CXSCREEN
             let sh = GetSystemMetrics(1); // SM_CYSCREEN
@@ -410,12 +410,7 @@ impl ConfirmDialog {
 
     /// Обновить панель результата по галочкам.
     fn refresh_result(&mut self) {
-        let text: Vec<u16> = self
-            .model
-            .applied_text()
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+        let text = wide_text(&self.model.applied_text());
         unsafe { SetWindowTextW(self.result_view, text.as_ptr()) };
     }
 
@@ -455,13 +450,10 @@ impl DialogImpl for ConfirmDialog {
             let mut y = 10;
             // предупреждение о слишком многих правках
             if self.model.too_many_edits {
-                let warn: Vec<u16> = format!(
+                let warn = wide_text(&format!(
                     "Предупреждение: слишком много правок ({}) — проверьте каждую внимательно",
                     self.model.edits.len()
-                )
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+                ));
                 CreateWindowExW(
                     0,
                     static_control(),
@@ -479,10 +471,7 @@ impl DialogImpl for ConfirmDialog {
                 y += 40;
             }
             // исходный текст
-            let src_label: Vec<u16> = "Исходный текст:"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let src_label = wide_text("Исходный текст:");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -497,12 +486,7 @@ impl DialogImpl for ConfirmDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            let src16: Vec<u16> = self
-                .model
-                .original
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let src16 = wide_text(&self.model.original);
             CreateWindowExW(
                 0,
                 edit_control(),
@@ -518,10 +502,7 @@ impl DialogImpl for ConfirmDialog {
                 std::ptr::null_mut(),
             );
             // результат
-            let res_label: Vec<u16> = "Результат (отмеченные правки):"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let res_label = wide_text("Результат (отмеченные правки):");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -557,7 +538,7 @@ impl DialogImpl for ConfirmDialog {
                 .iter()
                 .enumerate()
                 .map(|(i, label)| {
-                    let text: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+                    let text = wide_text(label);
                     CreateWindowExW(
                         0,
                         button_control(),
@@ -576,10 +557,7 @@ impl DialogImpl for ConfirmDialog {
                 .collect();
             y += (labels.len() as i32) * 24 + 30;
             // кнопки: «Заменить» и «Оставить как есть»
-            let apply: Vec<u16> = "Заменить"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let apply = wide_text("Заменить");
             CreateWindowExW(
                 0,
                 button_control(),
@@ -594,10 +572,7 @@ impl DialogImpl for ConfirmDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            let cancel: Vec<u16> = "Оставить как есть"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let cancel = wide_text("Оставить как есть");
             CreateWindowExW(
                 0,
                 button_control(),
@@ -690,6 +665,16 @@ fn to_wide(s: &str) -> LPCWSTR {
     let wide: Vec<u16> = s.encode_utf16().chain([0]).collect();
     // захват указателя остаётся валидным: Vec leak'd
     Box::into_raw(wide.into_boxed_slice()) as *mut u16
+}
+
+/// Текст для окна/меню/подсказки (UTF-16, NUL-терминированный): типографские
+/// спецсимволы («…», «→», «—», «⏎», ««»») заменены на обычную раскладку —
+/// системные шрифты контролов Win32 рисуют их нестабильно (задача 31).
+fn wide_text(text: &str) -> Vec<u16> {
+    crate::ui::plain_text(text)
+        .encode_utf16()
+        .chain([0])
+        .collect()
 }
 
 // --- окно настроек (задача 16) ---
@@ -900,7 +885,7 @@ impl DialogImpl for SettingsDialog {
             let hinstance = GetModuleHandleW(std::ptr::null_mut());
             let mut y = 10;
             let mut label = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     static_control(),
@@ -920,7 +905,7 @@ impl DialogImpl for SettingsDialog {
             };
             let label = &mut label;
             let mut edit = |text: &str, hwnd: HWND, y: &mut i32| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     edit_control(),
@@ -940,7 +925,7 @@ impl DialogImpl for SettingsDialog {
             };
             let edit = &mut edit;
             let mut check = |text: &str, hwnd: HWND, y: &mut i32, checked: bool| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     button_control(),
@@ -1112,7 +1097,7 @@ impl DialogImpl for SettingsDialog {
             self.clipboard_max_edit = edit(&s.clipboard.max_entries.to_string(), hwnd, &mut y);
 
             // --- кнопки ---
-            let save: Vec<u16> = "Сохранить".encode_utf16().chain([0]).collect();
+            let save = wide_text("Сохранить");
             CreateWindowExW(
                 0,
                 button_control(),
@@ -1127,7 +1112,7 @@ impl DialogImpl for SettingsDialog {
                 hinstance,
                 std::ptr::null_mut(),
             );
-            let cancel: Vec<u16> = "Отмена".encode_utf16().chain([0]).collect();
+            let cancel = wide_text("Отмена");
             CreateWindowExW(
                 0,
                 button_control(),
@@ -1223,7 +1208,7 @@ impl ClipboardDialog {
             .map(|e| format!("{} {}", e.id, e.preview(80)))
             .collect();
         let text = shown.join("\r\n");
-        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let wide = wide_text(&text);
         unsafe { SetWindowTextW(self.list_view, wide.as_ptr()) };
     }
 
@@ -1243,7 +1228,7 @@ impl ClipboardDialog {
             })
             .collect::<Vec<_>>()
             .join("\r\n");
-        let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let wide = wide_text(&text);
         unsafe { SetWindowTextW(self.templates_view, wide.as_ptr()) };
     }
 
@@ -1297,8 +1282,7 @@ impl DialogImpl for ClipboardDialog {
             let hinstance = GetModuleHandleW(std::ptr::null_mut());
             let mut y = 10;
             // поиск
-            let search_label: Vec<u16> =
-                "Поиск:".encode_utf16().chain(std::iter::once(0)).collect();
+            let search_label = wide_text("Поиск:");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -1329,10 +1313,7 @@ impl DialogImpl for ClipboardDialog {
             );
             y += 30;
             // список истории
-            let list_label: Vec<u16> = "История (строка = запись):"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let list_label = wide_text("История (строка = запись):");
             CreateWindowExW(
                 0,
                 static_control(),
@@ -1366,7 +1347,7 @@ impl DialogImpl for ClipboardDialog {
             // кнопки
             let mut x = 10;
             let button = |text: &str, id: i32, x: &mut i32, y: i32| -> HWND {
-                let wide: Vec<u16> = text.encode_utf16().chain([0]).collect();
+                let wide = wide_text(text);
                 let h = CreateWindowExW(
                     0,
                     button_control(),
@@ -1392,10 +1373,7 @@ impl DialogImpl for ClipboardDialog {
             let _ = button("Вставить шаблон", Self::BTN_TEMPLATE, &mut x, y);
             y += 34;
             // шаблоны
-            let tpl_label: Vec<u16> = "Шаблоны (подстановки {date}/{time}/{datetime}):"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
+            let tpl_label = wide_text("Шаблоны (подстановки {date}/{time}/{datetime}):");
             CreateWindowExW(
                 0,
                 static_control(),

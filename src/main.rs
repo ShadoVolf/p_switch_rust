@@ -137,7 +137,7 @@ fn cmd_detect(args: &[String]) -> Result<(), String> {
         Decision::Keep => println!("keep: {word}"),
         Decision::Convert => {
             let converted = convert(&word, current, current.other());
-            println!("convert: {word} → {converted}");
+            println!("convert: {word} -> {converted}");
         }
     }
     Ok(())
@@ -173,7 +173,7 @@ fn cmd_translit(args: &[String]) -> Result<(), String> {
 
 fn cmd_diff(args: &[String]) -> Result<(), String> {
     let Some(original) = args.first() else {
-        return Err("укажите ОРИГИНАЛ и ИСПРАВЛЕННЫЙ (каждый — в кавычках)".into());
+        return Err("укажите ОРИГИНАЛ и ИСПРАВЛЕННЫЙ (каждый - в кавычках)".into());
     };
     let corrected = args[1..].join(" ");
     if corrected.is_empty() {
@@ -186,7 +186,7 @@ fn cmd_diff(args: &[String]) -> Result<(), String> {
     }
     for (i, edit) in edits.iter().enumerate() {
         println!(
-            "{}. [{}..{}] {:?} → {:?}",
+            "{}. [{}..{}] {:?} -> {:?}",
             i + 1,
             edit.start,
             edit.end,
@@ -233,7 +233,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         );
         runtime.start().map_err(|e| e.to_string())?;
         if no_ui {
-            println!("pswitch: запущено (Ctrl+C — выход, без UI)");
+            println!("pswitch: запущено (Ctrl+C - выход, без UI)");
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
@@ -241,7 +241,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         // UI (этап 5): трей + опрос буфера обмена; правки — через окно
         // подтверждения, авто-применение выключаем
         pswitcher::runtime::set_ui_fallback(false);
-        println!("pswitch: запущено (трей; «Выход» в меню — остановка)");
+        println!("pswitch: запущено (трей; пункт \"Выход\" в меню - остановка)");
 
         // Трей за Arc: поток опроса буфера обращается к нему параллельно
         // циклу трея; трей крутится в главном потоке. Поток опроса держит
@@ -347,7 +347,7 @@ fn tray_action(runtime: &std::sync::Arc<pswitcher::runtime::Runtime>, action: &s
 
 fn usage_text() -> String {
     format!(
-        "pswitch {} — ядро P_Switcher (Rust): раскладка, детектор, текстовые операции\n\
+        "pswitch {} - ядро P_Switcher (Rust): раскладка, детектор, текстовые операции\n\
          \n\
          Использование: pswitch <КОМАНДА> [АРГУМЕНТЫ]\n\
          \n\
@@ -358,7 +358,7 @@ fn usage_text() -> String {
          \x20 translit <ТЕКСТ> [--to en|ru]     Транслит ГОСТ 7.79-2000 (система Б)\n\
          \x20 diff <ОРИГИНАЛ> <ИСПРАВЛЕННЫЙ>    Пословный дифф правок\n\
          \x20 run [--no-ui] [--default-settings]   Запустить приложение (только Windows);\
-         без --no-ui — трей-UI
+         без --no-ui - трей-UI
          \x20 help | version                    Справка | версия\n",
         env!("CARGO_PKG_VERSION")
     )
